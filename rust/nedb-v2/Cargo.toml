@@ -2,7 +2,7 @@
 name        = "nedb-engine"
 version     = "16.19.0"
 edition     = "2021"
-description = "NEDB v2 — content-addressed DAG storage engine with NQL and HTTP server (nedbd binary)"
+description = "NEDB v2 — content-addressed DAG storage engine with NQL and HTTP server (nedbd binary). Opt-in boot hydration (NITRO_NEDB_HYDRATION=true) materializes live collections in RAM at open for millisecond reads."
 license     = "BUSL-1.1"
 repository  = "https://github.com/aiassistsecure/nedb"
 homepage    = "https://github.com/aiassistsecure/nedb"
