@@ -126,10 +126,28 @@ class PortalStoreView(MVCCStore):
         self.watermark = watermark
         self._tombstone_seqs = tombstone_seqs
         self._keys_path = keys_path
+        self._hydrated = False
+
+    def hydrate(self, live_count: int) -> None:
+        """Seed the resident MVCC store before the post-checkpoint tail replays."""
+        with open(self._keys_path, encoding="utf-8") as keys:
+            for line in keys:
+                key = line.rstrip("\n")
+                state, doc, seq = self._sealed(key)
+                if state != "present" or seq is None or key in self._v:
+                    raise PortalError(f"invalid checkpoint key during hydration: {key!r}")
+                self.put(key, doc, seq)
+        if len(self._v) != live_count:
+            raise PortalError("checkpoint live-key count mismatch during hydration")
+        for key, seq in self._tombstone_seqs.items():
+            self.delete(key, seq)
+        self._hydrated = True
 
     # -- sealed resolution --------------------------------------------------
     def _sealed(self, key: str) -> Tuple[str, Optional[dict], Optional[int]]:
         """(state, doc, seq) for a key in the sealed shards."""
+        if self._hydrated:
+            return ("absent", None, None)
         state, raw = self._portal_set.probe(key)
         if state == "present":
             doc = json.loads(raw.decode("utf-8"))
@@ -180,7 +198,7 @@ class PortalStoreView(MVCCStore):
                 continue
             if self.get(k) is not None:
                 out.add(k)
-        if self._keys_path and os.path.exists(self._keys_path):
+        if not self._hydrated and self._keys_path and os.path.exists(self._keys_path):
             with open(self._keys_path, encoding="utf-8") as fh:
                 for line in fh:
                     k = line.rstrip("\n")
@@ -521,6 +539,12 @@ def try_portal_open(db: "NEDB") -> Optional[int]:
         portal_set, watermark,
         {k: int(v) for k, v in state.get("tombstone_seqs", {}).items()},
         os.path.join(data_dir, KEYS_FILE))
+    if os.environ.get("NITRO_NEDB_HYDRATION", "").strip().lower() == "true":
+        try:
+            db.store.hydrate(state["live_keys"])
+        except Exception:
+            portal_set.close()
+            raise
     db._portal_watermark = watermark
     return watermark
 

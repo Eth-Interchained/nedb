@@ -361,6 +361,31 @@ def test_checkpoint_crash_debris_is_ignored(tmp_path):
     db.close()
 
 
+def test_hydrated_portal_reads_and_tail(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    path = str(tmp_path / "hydrated")
+    db = _seed(path)
+    db.checkpoint()
+    db.put("items", "k1", {"n": 111})
+    db.close()
+
+    monkeypatch.setenv("NITRO_NEDB_HYDRATION", "true")
+    db = NEDB(path, portal_reads=True)
+    try:
+        with patch.object(db.store._portal_set, "probe", side_effect=AssertionError):
+            assert db.get("items", "k1")["n"] == 111
+            assert db.get("items", "k0") is None
+            assert db.get("items", "missing") is None
+            assert db.get("items", "k2")["n"] == 2
+            db.delete("items", "k2")
+            assert db.get("items", "k2") is None
+            assert db.store.keys("items:")
+            db.checkpoint()
+    finally:
+        db.close()
+
+
 if __name__ == "__main__":
     # CI runs the Python suites as plain scripts (no pytest). Execute each
     # test_* function with a fresh temp dir standing in for pytest's

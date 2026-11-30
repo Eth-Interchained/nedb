@@ -113,6 +113,9 @@ pub struct ScanStatus {
 pub struct Db {
     pub objects:        ObjectStore,
     pub id_index:       IdIndex,
+    /// Parsed live objects by their immutable content hashes. History and
+    /// integrity operations continue to use the authoritative object store.
+    hydrated_live:      Option<DashMap<String, Node>>,
     /// Deleted id → its tombstone hash. The GRAVEYARD.
     ///
     /// `id_index` answers "what is the current version of this key?", so a
@@ -207,6 +210,7 @@ impl Db {
         Self {
             objects:        ObjectStore::in_memory(),
             id_index:       IdIndex::in_memory(),
+            hydrated_live:  None,
             del_index:      IdIndex::in_memory(),
             sorted_indexes: SortedIndexes::new(),
             graph:          GraphStore::in_memory(),
@@ -270,6 +274,12 @@ impl Db {
 
     /// Open (or create) a database. Runs v1→v2 migration automatically if log.aof is present.
     pub fn open(db_root: &Path, dek: Option<Dek>) -> Result<Self> {
+        let hydrate = std::env::var("NITRO_NEDB_HYDRATION")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        Self::open_with_hydration(db_root, dek, hydrate)
+    }
+
+    fn open_with_hydration(db_root: &Path, dek: Option<Dek>, hydrate: bool) -> Result<Self> {
         std::fs::create_dir_all(db_root)?;
 
         // Split-brain guard FIRST — refuse before touching any store state.
@@ -286,6 +296,7 @@ impl Db {
         let mut db = Self {
             objects,
             id_index,
+            hydrated_live: None,
             del_index,
             sorted_indexes,
             graph,
@@ -316,6 +327,19 @@ impl Db {
         // Fast startup: load seq+head from MANIFEST if no sorted indexes need rebuilding.
         // Falls back to full object scan only when necessary (first open, or post-migration).
         db.startup_rebuild()?;
+
+        if hydrate && db._dir_lock.is_some() {
+            let objects = &db.objects;
+            let live = DashMap::new();
+            db.id_index.hydrate(|coll, id, hash| {
+                let node = objects.read(hash)?;
+                anyhow::ensure!(node.coll == coll && node.id == id,
+                    "invalid pointer for live id {coll}/{id} while hydrating");
+                live.insert(hash.to_owned(), node);
+                Ok(())
+            })?;
+            db.hydrated_live = Some(live);
+        }
 
         Ok(db)
     }
@@ -565,7 +589,7 @@ impl Db {
         self.ts_index_push(node.ts, seq);
 
         // Update id index (atomic file)
-        self.id_index.set(coll, id, &hash)?;
+        self.publish_live(&node)?;
 
         // Update sorted indexes
         if let Value::Object(ref obj) = data {
@@ -1035,7 +1059,7 @@ impl Db {
 
         // Parallel id-index updates
         let index_errors: Vec<anyhow::Error> = nodes.par_iter()
-            .filter_map(|node| self.id_index.set(&node.coll, &node.id, &node.hash).err())
+            .filter_map(|node| self.publish_live(node).err())
             .collect();
         if let Some(e) = index_errors.into_iter().next() { return Err(e); }
 
@@ -1414,7 +1438,7 @@ impl Db {
             coll:       coll.to_string(),
             seq,
             data:       serde_json::json!({"_deleted": id, "_prev": prev}),
-            prev:       Some(prev),
+            prev:       Some(prev.clone()),
             caused_by:  vec![],
             ts:         now(),
             valid_from: None,
@@ -1424,7 +1448,19 @@ impl Db {
         let hash = self.objects.write(&mut tombstone)?;
         self.update_head(coll, seq, &hash);
         // Remove the live id pointer — doc is now invisible to queries and list()
-        self.id_index.remove(coll, id)?;
+        let removed = self.id_index.remove_with_previous(coll, id)?;
+        if let (Some(live), Some(hash)) = (&self.hydrated_live, removed) {
+            live.remove(&hash);
+        }
+        // A sorted index points directly to an immutable object hash. Leaving
+        // that hash here would bypass the live id index and return a deleted row.
+        if !self.sorted_indexes.is_empty() {
+            if let Ok(Node { data: Value::Object(fields), .. }) = self.objects.read(&prev) {
+                for (field, value) in &fields {
+                    self.sorted_indexes.remove(coll, field, value, &prev);
+                }
+            }
+        }
         // …and MOVE it to the graveyard, so history stays reachable.
         //
         // Removing the live pointer without this made the document's whole
@@ -1443,7 +1479,30 @@ impl Db {
     /// Get the current version of a document by id.
     pub fn get(&self, coll: &str, id: &str) -> Option<Node> {
         let hash = self.id_index.get(coll, id)?;
-        self.objects.read(&hash).ok()
+        self.read_live(&hash)
+    }
+
+    fn read_live(&self, hash: &str) -> Option<Node> {
+        self.hydrated_live.as_ref().and_then(|live| live.get(hash).map(|entry| entry.clone()))
+            .or_else(|| self.objects.read(hash).ok())
+    }
+
+    fn publish_live(&self, node: &Node) -> Result<()> {
+        let previous = self.id_index.set_with_previous(&node.coll, &node.id, &node.hash)?;
+        if let Some(live) = &self.hydrated_live {
+            if let Some(prev) = previous {
+                if prev != node.hash {
+                    live.remove(&prev);
+                }
+            }
+            live.insert(node.hash.clone(), node.clone());
+            // An overlapping write can advance the live id between its index
+            // update and this cache publication. Never retain its older object.
+            if self.id_index.get(&node.coll, &node.id).as_deref() != Some(&node.hash) {
+                live.remove(&node.hash);
+            }
+        }
+        Ok(())
     }
 
     /// Get a specific version of a document by object hash.
@@ -1511,6 +1570,9 @@ impl Db {
 
     /// List all documents in a collection, returning current versions.
     pub fn list(&self, coll: &str) -> Vec<Node> {
+        if let Some(hashes) = self.id_index.hydrated_hashes(coll) {
+            return hashes.into_iter().filter_map(|hash| self.read_live(&hash)).collect();
+        }
         self.id_index
             .list_ids(coll)
             .into_iter()
@@ -1540,7 +1602,7 @@ impl Db {
             self.sorted_indexes
                 .range(coll, field, low, high, low_incl, high_incl)
                 .into_iter()
-                .filter_map(|h| self.objects.read(&h).ok())
+                .filter_map(|h| self.read_live(&h))
                 .collect(),
         )
     }
@@ -1558,7 +1620,7 @@ impl Db {
         for v in values {
             for h in self.sorted_indexes.exact(coll, field, v) {
                 if seen.insert(h.clone()) {
-                    if let Ok(node) = self.objects.read(&h) {
+                    if let Some(node) = self.read_live(&h) {
                         out.push(node);
                     }
                 }
@@ -1595,7 +1657,7 @@ impl Db {
             self.sorted_indexes
                 .top_k_asc(coll, field, limit)
                 .into_iter()
-                .filter_map(|h| self.objects.read(&h).ok())
+                .filter_map(|h| self.read_live(&h))
                 .collect()
         } else {
             let mut docs = self.list(coll);
@@ -1615,7 +1677,7 @@ impl Db {
             self.sorted_indexes
                 .top_k_desc(coll, field, limit)
                 .into_iter()
-                .filter_map(|h| self.objects.read(&h).ok())
+                .filter_map(|h| self.read_live(&h))
                 .collect()
         } else {
             let mut docs = self.list(coll);
@@ -2071,22 +2133,22 @@ fn recompute_head_and_tip(db: &Db, hashes: Vec<String>, max_seq: u64) {
 /// carries its own `coll`, `id` and `seq` — so a lost WAL is recoverable, and
 /// nothing here invents data.
 fn rebuild_id_index_from_nodes(db: &Db, nodes: &[Node]) -> usize {
-    let mut winner: std::collections::HashMap<(String, String), (u64, String)> =
+    let mut winner: std::collections::HashMap<(&str, &str), &Node> =
         std::collections::HashMap::new();
     for node in nodes {
-        let key = (node.coll.clone(), node.id.clone());
+        let key = (node.coll.as_str(), node.id.as_str());
         winner
             .entry(key)
             .and_modify(|cur| {
-                if node.seq > cur.0 {
-                    *cur = (node.seq, node.hash.clone());
+                if node.seq > cur.seq {
+                    *cur = node;
                 }
             })
-            .or_insert((node.seq, node.hash.clone()));
+            .or_insert(node);
     }
     let mut written = 0usize;
-    for ((coll, id), (_seq, hash)) in &winner {
-        if db.id_index.set(coll, id, hash).is_ok() {
+    for node in winner.into_values() {
+        if db.publish_live(node).is_ok() {
             written += 1;
         }
     }
@@ -2125,6 +2187,102 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn hydration_loads_only_live_rows_and_keeps_writes_durable() {
+        use serde_json::json;
+
+        let dir = tempdir().unwrap();
+        let coll = "hydration_docs";
+        let (a_old, a_live, deleted);
+        {
+            let db = Db::open_with_hydration(dir.path(), None, false).unwrap();
+            a_old = db.put(coll, "a", json!({"n": 1}), vec![], None, None).unwrap();
+            a_live = db.put(coll, "a", json!({"n": 2}), vec![], None, None).unwrap();
+            deleted = db.put(coll, "deleted", json!({"n": 3}), vec![], None, None).unwrap();
+            db.delete(coll, "deleted").unwrap();
+            db.flush_all();
+        }
+        {
+            let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+            let live = db.hydrated_live.as_ref().unwrap();
+            assert!(live.contains_key(&a_live.hash));
+            assert!(!live.contains_key(&a_old.hash));
+            assert!(!live.contains_key(&deleted.hash));
+            assert_eq!(db.id_index.list_ids(coll), vec!["a"]);
+            assert_eq!(db.list(coll)[0].hash, a_live.hash);
+            assert_eq!(db.get_as_of(coll, "deleted", deleted.seq).unwrap().hash, deleted.hash);
+
+            let a = db.put(coll, "a", json!({"n": 4}), vec![], None, None).unwrap();
+            db.put_batch(vec![(coll.into(), "b".into(), json!({"n": 5}), vec![], None, None)])
+                .unwrap();
+            assert!(live.contains_key(&a.hash));
+            assert!(!live.contains_key(&a_live.hash));
+            assert_eq!(db.id_index.list_ids(coll), vec!["a", "b"]);
+            db.delete(coll, "a").unwrap();
+            assert!(!live.contains_key(&a.hash));
+            assert_eq!(db.list(coll).iter().map(|node| node.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+            db.flush_all();
+        }
+        let db = Db::open_with_hydration(dir.path(), None, false).unwrap();
+        assert!(db.hydrated_live.is_none());
+        assert_eq!(db.list(coll)[0].data, json!({"n": 5}));
+        assert_eq!(db.id_index.list_ids(coll), vec!["b"]);
+        assert_eq!(db.get_as_of(coll, "a", a_old.seq).unwrap().hash, a_old.hash);
+    }
+
+    #[test]
+    fn hydration_fails_if_a_live_object_cannot_be_verified() {
+        let dir = tempdir().unwrap();
+        let hash;
+        {
+            let db = Db::open_with_hydration(dir.path(), None, false).unwrap();
+            hash = db.put("docs", "missing", serde_json::json!({}), vec![], None, None)
+                .unwrap().hash;
+            db.flush_all();
+        }
+        std::fs::remove_file(dir.path().join("objects").join(&hash[..2]).join(&hash[2..]))
+            .unwrap();
+        assert!(Db::open_with_hydration(dir.path(), None, true).is_err());
+    }
+
+    #[test]
+    fn hydrated_sql_reads_without_opening_object_or_id_files() {
+        let dir = tempdir().unwrap();
+        let node;
+        {
+            let db = Db::open_with_hydration(dir.path(), None, false).unwrap();
+            node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None)
+                .unwrap();
+            db.flush_all();
+        }
+        let db = Arc::new(Db::open_with_hydration(dir.path(), None, true).unwrap());
+        let index_path = dir.path().join("indexes/docs/id");
+        let object_path = dir.path().join("objects").join(&node.hash[..2]).join(&node.hash[2..]);
+        std::fs::rename(&index_path, index_path.with_extension("hidden")).unwrap();
+        std::fs::write(&object_path, "corrupt").unwrap();
+
+        assert_eq!(db.id_index.list_ids("docs"), vec!["a"]);
+        assert_eq!(db.get("docs", "a").unwrap().hash, node.hash);
+        assert_eq!(
+            crate::nesql::run(&db, "SELECT n FROM docs WHERE n >= 7").unwrap(),
+            vec![serde_json::json!({"n": 7})],
+        );
+        assert!(db.verify().1.contains(&node.hash));
+        assert!(db.get_as_of("docs", "a", node.seq).is_none());
+    }
+
+    #[test]
+    fn hydration_fails_if_a_live_pointer_is_empty() {
+        let dir = tempdir().unwrap();
+        {
+            let db = Db::open_with_hydration(dir.path(), None, false).unwrap();
+            db.id_index.set("docs", "a", "").unwrap();
+            db.flush_all();
+        }
+        let error = Db::open_with_hydration(dir.path(), None, true).err().unwrap();
+        assert!(error.to_string().contains("empty live id pointer"));
+    }
+
+    #[test]
     fn put_and_get() {
         let dir = tempdir().unwrap();
         let db = Db::open(dir.path(), None).unwrap();
@@ -2153,6 +2311,43 @@ mod tests {
             .filter_map(|n| n.data["height"].as_u64())
             .collect();
         assert_eq!(heights, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn sorted_indexes_only_return_current_live_versions() {
+        use serde_json::json;
+
+        let db = Db::in_memory();
+        let appointments = "appointments";
+        db.create_sorted_index(appointments, "client_id");
+        db.create_sorted_index(appointments, "start");
+        db.put(
+            appointments, "moved", json!({"client_id": 10, "start": "2026-11-29"}),
+            vec![], None, None,
+        ).unwrap();
+        let deleted = db.put(
+            appointments, "deleted", json!({"client_id": 10, "start": "2026-11-30"}),
+            vec![], None, None,
+        ).unwrap();
+        let current = db.put(
+            appointments, "moved", json!({"client_id": 30, "start": "2026-12-01"}),
+            vec![], None, None,
+        ).unwrap();
+        assert!(db.delete(appointments, "deleted").unwrap());
+        let exact = db.index_lookup(appointments, "client_id", &[json!(10), json!(30)]).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].hash, current.hash);
+
+        let bound = json!("2026-11-30");
+        let range = db.range_scan(appointments, "start", Some(&bound), None, true, false)
+            .unwrap();
+        assert_eq!(range.len(), 1);
+        assert_eq!(range[0].hash, current.hash);
+        assert_eq!(db.order_by_asc(appointments, "start", 1)[0].hash, current.hash);
+        assert_eq!(
+            db.get_as_of(appointments, "deleted", deleted.seq).unwrap().hash,
+            deleted.hash,
+        );
     }
 
     #[test]

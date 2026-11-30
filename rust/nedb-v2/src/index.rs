@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dashmap::DashMap;
 use serde_json::Value;
 
@@ -164,6 +164,8 @@ pub struct IdIndex {
     root:      PathBuf,
     /// In-memory store: (coll, id) → hash. None = disk-backed (normal mode).
     mem:       Option<Arc<dashmap::DashMap<(String, String), String>>>,
+    /// Optional live-id lookup by collection, backed by the ordinary disk WAL.
+    hydrated:  Option<DashMap<String, BTreeMap<String, String>>>,
     /// WAL write buffer — disk-backed mode buffers here, flushed to disk periodically.
     write_buf: Arc<dashmap::DashMap<(String, String), Option<String>>>,  // None = tombstone
     /// Serializes flushes. A leaf's tmp path is derived from the leaf
@@ -180,7 +182,7 @@ impl IdIndex {
     pub fn new(db_root: &Path) -> Result<Self> {
         let root = db_root.join("indexes");
         fs::create_dir_all(&root)?;
-        Ok(Self { root, mem: None, write_buf: Arc::new(dashmap::DashMap::new()),
+        Ok(Self { root, mem: None, hydrated: None, write_buf: Arc::new(dashmap::DashMap::new()),
                   flush_lock: std::sync::Mutex::new(()) })
     }
 
@@ -189,9 +191,82 @@ impl IdIndex {
         Self {
             root:      PathBuf::from(":memory:"),
             mem:       Some(Arc::new(dashmap::DashMap::new())),
+            hydrated:  None,
             write_buf: Arc::new(dashmap::DashMap::new()),
             flush_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    /// Build a live-id snapshot before the database is shared with callers.
+    pub(crate) fn hydrate(
+        &mut self,
+        mut load_live: impl FnMut(&str, &str, &str) -> Result<()>,
+    ) -> Result<()> {
+        let hydrated = DashMap::new();
+        for collection in fs::read_dir(&self.root)? {
+            let collection = collection?;
+            if !collection.file_type()?.is_dir() {
+                continue;
+            }
+            let coll = collection.file_name().to_string_lossy().into_owned();
+            let id_root = collection.path().join("id");
+            let shards = match fs::read_dir(&id_root) {
+                Ok(shards) => shards,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let mut rows = BTreeMap::new();
+            for shard in shards {
+                let shard = shard?;
+                if !shard.file_type()?.is_dir() {
+                    continue;
+                }
+                for leaf in fs::read_dir(shard.path())? {
+                    let leaf = leaf?;
+                    let name = leaf.file_name();
+                    let name = name.to_string_lossy();
+                    if name.ends_with(".tmp") {
+                        continue;
+                    }
+                    let id = decode_id(&name);
+                    let key = (coll.clone(), id.clone());
+                    if self.write_buf.contains_key(&key) || rows.contains_key(&id) {
+                        continue;
+                    }
+                    let encoded = self.path(&coll, &id);
+                    let raw = self.raw_path(&coll, &id);
+                    let hash = match fs::read_to_string(&encoded) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && raw != encoded => {
+                            fs::read_to_string(&raw)
+                        }
+                        other => other,
+                    }.with_context(|| format!("hydrate live id {coll}/{id}"))?;
+                    let hash = hash.trim();
+                    anyhow::ensure!(!hash.is_empty(), "empty live id pointer while hydrating {coll}/{id}");
+                    rows.insert(id, hash.to_owned());
+                }
+            }
+            hydrated.insert(coll, rows);
+        }
+        for entry in &*self.write_buf {
+            let (coll, id) = entry.key();
+            if let Some(hash) = entry.value() {
+                hydrated.entry(coll.clone()).or_default().insert(id.clone(), hash.clone());
+            }
+        }
+        for rows in &hydrated {
+            for (id, hash) in rows.value() {
+                load_live(rows.key(), id, hash)?;
+            }
+        }
+        self.hydrated = Some(hydrated);
+        Ok(())
+    }
+
+    pub(crate) fn hydrated_hashes(&self, coll: &str) -> Option<Vec<String>> {
+        self.hydrated.as_ref().map(|index| {
+            index.get(coll).map(|rows| rows.values().cloned().collect()).unwrap_or_default()
+        })
     }
 
     /// Flush the WAL write buffer to disk in parallel. Called by the background ticker.
@@ -341,6 +416,9 @@ impl IdIndex {
         if let Some(ref mem) = self.mem {
             return mem.get(&(coll.to_string(), id.to_string())).map(|v| v.clone());
         }
+        if let Some(ref hydrated) = self.hydrated {
+            return hydrated.get(coll).and_then(|rows| rows.get(id).cloned());
+        }
         // Check WAL buffer first — may have an unflushed write or tombstone
         let key = (coll.to_string(), id.to_string());
         if let Some(entry) = self.write_buf.get(&key) {
@@ -366,16 +444,26 @@ impl IdIndex {
     /// Disk mode: writes to WAL buffer only (zero I/O on hot path).
     /// Background ticker flushes WAL to disk every 1s via Rayon.
     pub fn set(&self, coll: &str, id: &str, hash: &str) -> Result<()> {
+        self.set_with_previous(coll, id, hash).map(|_| ())
+    }
+
+    /// Publish a live ID and return the replaced hash when hydrated.
+    pub(crate) fn set_with_previous(&self, coll: &str, id: &str, hash: &str) -> Result<Option<String>> {
         if let Some(ref mem) = self.mem {
             mem.insert((coll.to_string(), id.to_string()), hash.to_string());
-            return Ok(());
+            return Ok(None);
+        }
+        if let Some(ref hydrated) = self.hydrated {
+            let mut rows = hydrated.entry(coll.to_owned()).or_default();
+            self.write_buf.insert((coll.to_owned(), id.to_owned()), Some(hash.to_owned()));
+            return Ok(rows.insert(id.to_owned(), hash.to_owned()));
         }
         // WAL: buffer the update, no disk I/O here
         self.write_buf.insert(
             (coll.to_string(), id.to_string()),
             Some(hash.to_string()),
         );
-        Ok(())
+        Ok(None)
     }
 
     /// List all doc IDs in a collection (memory map or disk + WAL merge).
@@ -389,6 +477,9 @@ impl IdIndex {
                 .collect();
             ids.sort_unstable();
             return ids;
+        }
+        if let Some(ref hydrated) = self.hydrated {
+            return hydrated.get(coll).map(|rows| rows.keys().cloned().collect()).unwrap_or_default();
         }
         // Read from disk then overlay WAL (adds buffered writes, removes tombstones)
         let id_root = self.root.join(coll).join("id");
@@ -451,13 +542,23 @@ impl IdIndex {
     /// Remove the id index entry for a document (tombstone / delete).
     /// Disk mode: writes a tombstone to the WAL buffer; flushed to disk on next ticker.
     pub fn remove(&self, coll: &str, id: &str) -> Result<()> {
+        self.remove_with_previous(coll, id).map(|_| ())
+    }
+
+    /// Remove a live ID and return the removed hash when hydrated.
+    pub(crate) fn remove_with_previous(&self, coll: &str, id: &str) -> Result<Option<String>> {
         if let Some(ref mem) = self.mem {
             mem.remove(&(coll.to_string(), id.to_string()));
-            return Ok(());
+            return Ok(None);
+        }
+        if let Some(ref hydrated) = self.hydrated {
+            let mut rows = hydrated.entry(coll.to_owned()).or_default();
+            self.write_buf.insert((coll.to_owned(), id.to_owned()), None);
+            return Ok(rows.remove(id));
         }
         // WAL tombstone: None value means "delete this file on flush"
         self.write_buf.insert((coll.to_string(), id.to_string()), None);
-        Ok(())
+        Ok(None)
     }
 
     /// List all known collections.
