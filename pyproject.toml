@@ -11,7 +11,7 @@ build-backend = "hatchling.build"
 [project]
 name = "nedb-engine"
 version = "16.19.0"
-description = "NEDB — a versioned, self-compressing, time-traveling embedded database (replay-protected, idempotent, relational, searchable) with durable AOF persistence and a server daemon (nedbd)."
+description = "NEDB — a versioned, self-compressing, time-traveling embedded database (replay-protected, idempotent, relational, searchable) with durable AOF persistence and a server daemon (nedbd). Opt-in boot hydration (NITRO_NEDB_HYDRATION=true) keeps the live dataset resident in RAM for millisecond reads."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "BUSL-1.1" }
