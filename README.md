@@ -127,6 +127,12 @@ traversable — and the same hash chain that keeps it honest also protects it.
 
 ---
 
+## Boot hydration
+
+Set `NITRO_NEDB_HYDRATION=true` in the process that opens the database. On an exclusive durable Rust open, the engine loads current document IDs and live records into RAM before open returns. Embedded clients and the HTTP daemon use this same open path. Writes refresh the resident state and deletes remove the live entry. The DAG retains the version history on disk.
+
+In the Python engine, ordinary replay already builds resident state. A portal open with hydration enabled loads the sealed checkpoint into the in-memory version store before replaying the tail. Size memory for the live dataset and allow time at startup to read it. The flag defaults to off.
+
 ## Portals — data stays on disk, access is immediate · *new*
 
 A database should not need RAM proportional to its history just to *open*.
