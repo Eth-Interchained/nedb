@@ -1,1 +1,0 @@
-Same three description lines as aiassistsecure/nedb PR #24, ported to the flagship so the 20.21.22 packages carry them: opt-in boot hydration (NITRO_NEDB_HYDRATION=true) materializes the live dataset in RAM at open. README already carries the Boot hydration section (PR #226). No version fields touched - the release tool owns those.
