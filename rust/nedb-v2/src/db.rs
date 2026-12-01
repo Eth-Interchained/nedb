@@ -65,6 +65,7 @@ struct HydrationService {
     checkpoint_version: parking_lot::Mutex<Option<(u64, String)>>,
     started: AtomicBool,
     requested: AtomicBool,
+    foreground_scans: AtomicU64,
     worker: std::sync::OnceLock<std::thread::Thread>,
 }
 
@@ -389,6 +390,7 @@ impl Db {
                 checkpoint_version: parking_lot::Mutex::new(checkpoint_version),
                 started: AtomicBool::new(false),
                 requested: AtomicBool::new(false),
+                foreground_scans: AtomicU64::new(0),
                 worker: std::sync::OnceLock::new(),
             });
             if db.id_index.is_hydrated() {
@@ -462,7 +464,15 @@ impl Db {
         if !self.id_index.is_hydrated() {
             let Some(live) = &self.hydrated_live else { return Ok(()) };
             let mut checked = 0;
-            published_now = self.id_index.hydrate(&cancelled, |coll, id, hash| {
+            let service = self.hydration_service.as_ref().expect("checkpoint service");
+            let yield_to_reads = || {
+                while self.id_index.pointers_ready() && service.foreground_scans.load(Ordering::Acquire) != 0 {
+                    if cancelled() { return true; }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                cancelled()
+            };
+            published_now = self.id_index.hydrate(yield_to_reads, |coll, id, hash| {
                 let node = match self.read_hydrated_object(coll, id, hash) {
                     Ok(node) => node,
                     Err(error) => {
@@ -1762,6 +1772,14 @@ impl Db {
 
     /// List all documents in a collection, returning current versions.
     pub fn list(&self, coll: &str) -> Vec<Node> {
+        struct ForegroundScan<'a>(&'a AtomicU64);
+        impl Drop for ForegroundScan<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
+        }
+        let _scan = self.hydration_service.as_ref().filter(|_| !self.id_index.is_hydrated()).map(|service| {
+            service.foreground_scans.fetch_add(1, Ordering::AcqRel);
+            ForegroundScan(&service.foreground_scans)
+        });
         if let Some(hashes) = self.id_index.hydrated_hashes(coll) {
             return hashes.into_iter().filter_map(|hash| self.read_live(&hash)).collect();
         }
