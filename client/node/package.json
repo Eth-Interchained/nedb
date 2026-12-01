@@ -1,6 +1,6 @@
 {
   "name": "nedb-engine-client",
-  "version": "20.21.22",
+  "version": "20.22.23",
   "description": "TypeScript/JavaScript client for the nedbd HTTP API (nedb-engine)",
   "main": "dist/index.js",
   "module": "dist/index.esm.js",
