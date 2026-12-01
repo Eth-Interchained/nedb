@@ -126,9 +126,8 @@ impl NedbCore {
             None => None,
         };
         let encrypted = dek.is_some();
-        let db = Db::open(std::path::Path::new(path), dek)
+        let inner = Db::open_managed(std::path::Path::new(path), dek)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let inner = Arc::new(db);
         // Durability parity with nedbd (2.8.5): periodic WAL + MANIFEST flush, not only at exit.
         if let Some(ms) = Db::embedded_flush_interval_ms() {
             Db::start_manifest_ticker(Arc::clone(&inner), ms);
@@ -143,6 +142,12 @@ impl NedbCore {
     /// this instead of trusting env plumbing.
     fn encrypted(&self) -> bool {
         self.encrypted
+    }
+
+    /// Queue an end-of-day checkpoint on the hydration worker.
+    /// True means the request was accepted, including a coalesced request.
+    fn request_hydration_checkpoint(&self) -> bool {
+        self.inner.request_hydration_checkpoint()
     }
 
     // ── Indexes ────────────────────────────────────────────────────────────────

@@ -64,7 +64,7 @@ impl Dek {
     }
 }
 
-fn blake2b(data: &[u8]) -> String {
+pub(crate) fn blake2b(data: &[u8]) -> String {
     let mut h = Blake2b512::new();
     h.update(data);
     hex::encode(&h.finalize()[..32])   // use first 32 bytes → 64 hex chars
@@ -83,7 +83,7 @@ fn dag_v3_enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn encrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
+pub(crate) fn encrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
     use aes_gcm::{Aes256Gcm, KeyInit, aead::{Aead, OsRng, rand_core::RngCore}};
     let cipher = Aes256Gcm::new_from_slice(&dek.0)?;
     let mut nonce_bytes = [0u8; 12];
@@ -97,7 +97,7 @@ fn encrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
+pub(crate) fn decrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
     use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
     if data.len() < 12 { bail!("ciphertext too short"); }
     let (nonce_bytes, ciphertext) = data.split_at(12);
