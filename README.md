@@ -129,9 +129,13 @@ traversable — and the same hash chain that keeps it honest also protects it.
 
 ## Boot hydration
 
-Set `NITRO_NEDB_HYDRATION=true` in the process that opens the database. On an exclusive durable Rust open, the engine loads current document IDs and live records into RAM before open returns. Embedded clients and the HTTP daemon use this same open path. Writes refresh the resident state and deletes remove the live entry. The DAG retains the version history on disk.
+Set `NITRO_NEDB_HYDRATION=true` in the process that opens the database. On the first exclusive open of a durable native store, the engine loads the live records and current IDs into memory, then writes `checkpoints/native-live-v1.bin` beside the database's `MANIFEST`. Allow time for this first pass and size RAM for the live dataset.
 
-In the Python engine, ordinary replay already builds resident state. A portal open with hydration enabled loads the sealed checkpoint into the in-memory version store before replaying the tail. Size memory for the live dataset and allow time at startup to read it. The flag defaults to off.
+On subsequent opens, the native Python binding and HTTP daemon read the checkpoint and start serving while a background worker warms the current ID index. Current ID pointers still determine which version is visible. This includes writes and deletions made since the checkpoint. A query that needs an index the worker is still warming can incur disk reads.
+
+After hydration the engine replaces the same checkpoint atomically. Each store retains one completed checkpoint. With a managed native Python handle, call `core.request_hydration_checkpoint()` to queue a fresh checkpoint at closing time. A true return value means the worker accepted the request. The engine logs completion after replacing the file. Encrypted stores encrypt the checkpoint with the store key. An unreadable or damaged checkpoint triggers a rebuild from the store. Keep the database files when backing up or moving the store, including the DAG and its indexes.
+
+The flag defaults to off. The separate pure-Python engine uses its existing AOF and portal checkpoint formats. With hydration enabled, a portal open loads its sealed checkpoint into the in-memory version store before replaying the tail.
 
 ## Portals — data stays on disk, access is immediate · *new*
 

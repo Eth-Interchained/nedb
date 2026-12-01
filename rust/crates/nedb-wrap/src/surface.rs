@@ -44,7 +44,7 @@ impl Surface {
     /// with the engine — `NEDB_DAG_V3`).
     pub fn open(path: &std::path::Path) -> anyhow::Result<Self> {
         Ok(Self {
-            db: std::sync::Arc::new(Db::open(path, None)?),
+            db: Db::open_managed(path, None)?,
             mappings: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             shadow_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -57,7 +57,7 @@ impl Surface {
             .unwrap_or_else(|| b"nedb-wrap".to_vec());
         let dek = nedb_engine::Dek::from_tmk(&tmk, &name);
         Ok(Self {
-            db: std::sync::Arc::new(Db::open(path, Some(dek))?),
+            db: Db::open_managed(path, Some(dek))?,
             mappings: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             shadow_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })

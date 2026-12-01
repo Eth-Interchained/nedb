@@ -183,10 +183,9 @@ impl Manager {
         for name in names {
             let db_path = inner.data_dir.join(&name);
             let dek = tmk.map(|k| crate::store::Dek::from_tmk(&k, name.as_bytes()));
-            match Db::open(&db_path, dek) {
-                Ok(db) => {
+            match Db::open_managed(&db_path, dek) {
+                Ok(db_arc) => {
                     nlog!(log_tx, "  [nedbd] opened database {:?}", name);
-                    let db_arc = Arc::new(db);
                     Db::start_cold_scan(Arc::clone(&db_arc));
                     // Flush MANIFEST every 1s in background — removes I/O from write path
                     Db::start_manifest_ticker(Arc::clone(&db_arc), 1000);
@@ -226,7 +225,7 @@ impl Manager {
         } else {
             let db_path = data_dir.join(name);
             let dek = tmk.map(|k| crate::store::Dek::from_tmk(&k, name.as_bytes()));
-            let db = Arc::new(Db::open(&db_path, dek)?);
+            let db = Db::open_managed(&db_path, dek)?;
             Db::start_cold_scan(Arc::clone(&db));
             Db::start_manifest_ticker(Arc::clone(&db), 1000);
             db

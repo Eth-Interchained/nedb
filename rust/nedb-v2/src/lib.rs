@@ -37,6 +37,7 @@ pub mod merge;
 pub mod conflict;
 pub mod migrate;
 pub mod db;
+mod hydration_checkpoint;
 pub mod exit;
 pub mod nql;
 pub mod pgwire;

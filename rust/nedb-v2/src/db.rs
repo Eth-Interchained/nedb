@@ -16,6 +16,7 @@ use parking_lot::RwLock;
 use crate::store::{Dek, Node, ObjectStore};
 use crate::index::{IdIndex, OrderedValue, SortedIndexes};
 use crate::graph::GraphStore;
+use crate::hydration_checkpoint::{self, Checkpoint};
 use crate::migrate;
 
 // ── A note on where diagnostics go ───────────────────────────────────────
@@ -57,6 +58,14 @@ struct Manifest {
     /// or cold scan).
     #[serde(default)]
     coll_tips: std::collections::HashMap<String, String>,
+}
+
+struct HydrationService {
+    dek: Option<Dek>,
+    checkpoint_version: parking_lot::Mutex<Option<(u64, String)>>,
+    started: AtomicBool,
+    requested: AtomicBool,
+    worker: std::sync::OnceLock<std::thread::Thread>,
 }
 
 /// Default cap for `since()` when the caller passes `limit == 0`. Bounds the
@@ -116,6 +125,7 @@ pub struct Db {
     /// Parsed live objects by their immutable content hashes. History and
     /// integrity operations continue to use the authoritative object store.
     hydrated_live:      Option<DashMap<String, Node>>,
+    hydration_service:  Option<HydrationService>,
     /// Deleted id → its tombstone hash. The GRAVEYARD.
     ///
     /// `id_index` answers "what is the current version of this key?", so a
@@ -211,6 +221,7 @@ impl Db {
             objects:        ObjectStore::in_memory(),
             id_index:       IdIndex::in_memory(),
             hydrated_live:  None,
+            hydration_service: None,
             del_index:      IdIndex::in_memory(),
             sorted_indexes: SortedIndexes::new(),
             graph:          GraphStore::in_memory(),
@@ -274,6 +285,22 @@ impl Db {
 
     /// Open (or create) a database. Runs v1→v2 migration automatically if log.aof is present.
     pub fn open(db_root: &Path, dek: Option<Dek>) -> Result<Self> {
+        let db = Self::open_configured(db_root, dek)?;
+        if db.hydration_service.is_some() && !db.id_index.is_hydrated() {
+            db.run_hydration_pass(|| false, true)?;
+        }
+        Ok(db)
+    }
+
+    /// Open a long-lived native store. A checkpoint-backed open lets requests
+    /// use the store while the service hydrates the live ID index.
+    pub fn open_managed(db_root: &Path, dek: Option<Dek>) -> Result<Arc<Self>> {
+        let db = Arc::new(Self::open_configured(db_root, dek)?);
+        Self::start_hydration_service(&db);
+        Ok(db)
+    }
+
+    fn open_configured(db_root: &Path, dek: Option<Dek>) -> Result<Self> {
         let hydrate = std::env::var("NITRO_NEDB_HYDRATION")
             .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
         Self::open_with_hydration(db_root, dek, hydrate)
@@ -297,6 +324,7 @@ impl Db {
             objects,
             id_index,
             hydrated_live: None,
+            hydration_service: None,
             del_index,
             sorted_indexes,
             graph,
@@ -329,19 +357,183 @@ impl Db {
         db.startup_rebuild()?;
 
         if hydrate && db._dir_lock.is_some() {
-            let objects = &db.objects;
             let live = DashMap::new();
-            db.id_index.hydrate(|coll, id, hash| {
-                let node = objects.read(hash)?;
-                anyhow::ensure!(node.coll == coll && node.id == id,
-                    "invalid pointer for live id {coll}/{id} while hydrating");
-                live.insert(hash.to_owned(), node);
-                Ok(())
-            })?;
+            let checkpoint = match hydration_checkpoint::load(&db.root, dek.as_ref()) {
+                Ok(checkpoint) => checkpoint,
+                Err(err) => {
+                    eprintln!("nedb: ignoring live hydration checkpoint: {err}");
+                    None
+                }
+            };
+            let checkpoint_version = if let Some(checkpoint) = checkpoint {
+                // A checkpoint is only a hash cache. Point reads still look up
+                // the current ID through the canonical index and can only see
+                // a cached object if its immutable hash is still requested.
+                eprintln!("nedb: loaded {} live hydration checkpoint objects", checkpoint.nodes.len());
+                for node in checkpoint.nodes {
+                    live.insert(node.hash.clone(), node);
+                }
+                db.id_index.prepare_background_hydration();
+                Some((checkpoint.seq, checkpoint.head))
+            } else {
+                db.id_index.hydrate(|| false, |coll, id, hash| {
+                    let node = db.read_hydrated_object(coll, id, hash)?;
+                    live.insert(hash.to_owned(), node);
+                    Ok(())
+                })?;
+                None
+            };
             db.hydrated_live = Some(live);
+            db.hydration_service = Some(HydrationService {
+                dek,
+                checkpoint_version: parking_lot::Mutex::new(checkpoint_version),
+                started: AtomicBool::new(false),
+                requested: AtomicBool::new(false),
+                worker: std::sync::OnceLock::new(),
+            });
+            if db.id_index.is_hydrated() {
+                if let Err(err) = db.refresh_hydration_checkpoint() {
+                    eprintln!("nedb: could not save live hydration checkpoint: {err}");
+                }
+            }
         }
 
         Ok(db)
+    }
+
+    fn read_hydrated_object(&self, coll: &str, id: &str, hash: &str) -> Result<Node> {
+        let node = self.objects.read(hash)?;
+        anyhow::ensure!(node.coll == coll && node.id == id,
+            "invalid pointer for live id {coll}/{id} while hydrating");
+        Ok(node)
+    }
+
+    /// Start the worker once after an owned binding or server publishes its Db.
+    /// Checkpoint opens return without walking the ID leaves. Until their
+    /// snapshot is published, requests resolve IDs through the normal index.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_hydration_service(db: &Arc<Self>) {
+        let Some(service) = &db.hydration_service else { return };
+        if service.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(db);
+        std::thread::spawn(move || {
+            use std::time::{Duration, Instant};
+            if let Some(db) = weak.upgrade() {
+                if let Some(service) = &db.hydration_service {
+                    let _ = service.worker.set(std::thread::current());
+                }
+            }
+            let mut refresh_after = Instant::now() + Duration::from_secs(7);
+            while let Some(db) = weak.upgrade() {
+                let refresh = Instant::now() >= refresh_after;
+                if let Err(err) = db.run_hydration_pass(|| Arc::strong_count(&db) == 1, refresh) {
+                    eprintln!("nedb: live hydration service: {err}");
+                }
+                if refresh {
+                    refresh_after = Instant::now() + Duration::from_secs(7);
+                }
+                drop(db);
+                std::thread::park_timeout(Duration::from_secs(1));
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_hydration_service(_db: &Arc<Self>) {}
+
+    /// Queue an asynchronous checkpoint write even if the head is unchanged.
+    /// Multiple requests before a write starts coalesce into that write.
+    pub fn request_hydration_checkpoint(&self) -> bool {
+        let Some(service) = &self.hydration_service else { return false };
+        if !service.started.load(Ordering::Acquire) {
+            return false;
+        }
+        service.requested.store(true, Ordering::Release);
+        if let Some(worker) = service.worker.get() {
+            worker.unpark();
+        }
+        true
+    }
+
+    fn run_hydration_pass(&self, cancelled: impl Fn() -> bool, refresh: bool) -> Result<()> {
+        let mut published_now = false;
+        if !self.id_index.is_hydrated() {
+            let Some(live) = &self.hydrated_live else { return Ok(()) };
+            let mut checked = 0;
+            published_now = self.id_index.hydrate(&cancelled, |coll, id, hash| {
+                let node = match self.read_hydrated_object(coll, id, hash) {
+                    Ok(node) => node,
+                    Err(error) => {
+                        // Verification is of the canonical object, including
+                        // any cached copy that served a read before this pass.
+                        live.remove(hash);
+                        hydration_checkpoint::invalidate(&self.root);
+                        return Err(error);
+                    }
+                };
+                live.insert(hash.to_owned(), node);
+                checked += 1;
+                if checked % 128 == 0 {
+                    std::thread::yield_now();
+                }
+                Ok(())
+            })?;
+            if !published_now {
+                return Ok(());
+            }
+            live.retain(|hash, node| self.id_index.get(&node.coll, &node.id).as_ref() == Some(hash));
+            eprintln!("nedb: live ID hydration ready ({} cached objects)", live.len());
+            if let Some(service) = &self.hydration_service {
+                *service.checkpoint_version.lock() = None;
+            }
+        }
+        if !cancelled() {
+            let Some(service) = &self.hydration_service else { return Ok(()) };
+            let requested = service.requested.swap(false, Ordering::AcqRel);
+            let forced = requested || published_now;
+            if forced || refresh {
+                let written = self.try_refresh_hydration_checkpoint(forced);
+                if forced && !matches!(written, Ok(true)) {
+                    service.requested.store(true, Ordering::Release);
+                }
+                written?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refresh a disposable hash cache after changes. It is safe for the
+    /// snapshot to lag a write: no saved ID mapping is loaded on restart.
+    pub fn refresh_hydration_checkpoint(&self) -> Result<()> {
+        self.try_refresh_hydration_checkpoint(false).map(|_| ())
+    }
+
+    fn try_refresh_hydration_checkpoint(&self, force: bool) -> Result<bool> {
+        let Some(service) = &self.hydration_service else { return Ok(false) };
+        if !self.id_index.is_hydrated() {
+            return Ok(false);
+        }
+        let mut checkpoint_version = service.checkpoint_version.lock();
+        let version = (self.seq.load(Ordering::Acquire), self.head());
+        if !force && checkpoint_version.as_ref() == Some(&version) {
+            return Ok(false);
+        }
+        let hashes = self.id_index.live_hashes_snapshot().unwrap_or_default();
+        let nodes = hashes.iter().map(|hash| self.read_live(hash)).collect::<Option<Vec<_>>>();
+        if self.seq.load(Ordering::Acquire) != version.0 || self.head() != version.1 {
+            return Ok(false);
+        }
+        let nodes = nodes.ok_or_else(|| anyhow::anyhow!("live object unavailable while refreshing hydration checkpoint"))?;
+        let checkpoint = Checkpoint { seq: version.0, head: version.1.clone(), nodes };
+        hydration_checkpoint::write(&self.root, service.dek.as_ref(), &checkpoint)?;
+        if force || checkpoint_version.is_none() {
+            eprintln!("nedb: saved live hydration checkpoint ({} objects, next seq {})",
+                checkpoint.nodes.len(), checkpoint.seq);
+        }
+        *checkpoint_version = Some(version);
+        Ok(true)
     }
 
     /// Smart startup:
@@ -2280,6 +2472,33 @@ mod tests {
         }
         let error = Db::open_with_hydration(dir.path(), None, true).err().unwrap();
         assert!(error.to_string().contains("empty live id pointer"));
+    }
+
+    #[test]
+    fn queued_checkpoint_rewrites_an_unchanged_database() {
+        use std::time::{Duration, Instant};
+
+        assert!(!Db::in_memory().request_hydration_checkpoint());
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Db::open_with_hydration(dir.path(), None, true).unwrap());
+        let path = dir.path().join("checkpoints/native-live-v1.bin");
+        assert!(path.is_file());
+        assert!(!db.request_hydration_checkpoint());
+        Db::start_hydration_service(&db);
+        std::fs::remove_file(&path).unwrap();
+        let head = db.head();
+        let seq = db.seq.load(Ordering::Acquire);
+        assert!(db.request_hydration_checkpoint());
+        assert!(db.request_hydration_checkpoint());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let checkpoint = hydration_checkpoint::load(dir.path(), None).unwrap().unwrap();
+        assert_eq!(checkpoint.head, head);
+        assert_eq!(checkpoint.seq, seq);
+        assert!(checkpoint.nodes.is_empty());
     }
 
     #[test]

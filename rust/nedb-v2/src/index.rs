@@ -14,10 +14,10 @@
 //!    Rebuilt from object store on startup. Persisted as a compact binary
 //!    file for fast cold start. Used for ORDER BY field ASC/DESC LIMIT n.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use dashmap::DashMap;
 use serde_json::Value;
@@ -165,7 +165,9 @@ pub struct IdIndex {
     /// In-memory store: (coll, id) → hash. None = disk-backed (normal mode).
     mem:       Option<Arc<dashmap::DashMap<(String, String), String>>>,
     /// Optional live-id lookup by collection, backed by the ordinary disk WAL.
-    hydrated:  Option<DashMap<String, BTreeMap<String, String>>>,
+    hydrated:  OnceLock<DashMap<String, BTreeMap<String, String>>>,
+    /// Mutations during a background scan, folded in at publication.
+    hydration_changes: Option<Mutex<LivePointerUpdates>>,
     /// WAL write buffer — disk-backed mode buffers here, flushed to disk periodically.
     write_buf: Arc<dashmap::DashMap<(String, String), Option<String>>>,  // None = tombstone
     /// Serializes flushes. A leaf's tmp path is derived from the leaf
@@ -178,11 +180,13 @@ pub struct IdIndex {
     flush_lock: std::sync::Mutex<()>,
 }
 
+type LivePointerUpdates = HashMap<(String, String), Option<String>>;
+
 impl IdIndex {
     pub fn new(db_root: &Path) -> Result<Self> {
         let root = db_root.join("indexes");
         fs::create_dir_all(&root)?;
-        Ok(Self { root, mem: None, hydrated: None, write_buf: Arc::new(dashmap::DashMap::new()),
+        Ok(Self { root, mem: None, hydrated: OnceLock::new(), hydration_changes: None, write_buf: Arc::new(dashmap::DashMap::new()),
                   flush_lock: std::sync::Mutex::new(()) })
     }
 
@@ -191,17 +195,39 @@ impl IdIndex {
         Self {
             root:      PathBuf::from(":memory:"),
             mem:       Some(Arc::new(dashmap::DashMap::new())),
-            hydrated:  None,
+            hydrated:  OnceLock::new(),
+            hydration_changes: None,
             write_buf: Arc::new(dashmap::DashMap::new()),
             flush_lock: std::sync::Mutex::new(()),
         }
     }
 
-    /// Build a live-id snapshot before the database is shared with callers.
+    pub(crate) fn prepare_background_hydration(&mut self) {
+        self.hydration_changes = Some(Mutex::new(HashMap::new()));
+    }
+
+    pub(crate) fn is_hydrated(&self) -> bool {
+        self.hydrated.get().is_some()
+    }
+
+    /// Build a live-id snapshot and merge writes that overlapped the scan.
+    /// Copies the initial write buffer so its flush may proceed independently.
     pub(crate) fn hydrate(
-        &mut self,
+        &self,
+        cancelled: impl Fn() -> bool,
         mut load_live: impl FnMut(&str, &str, &str) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        if self.is_hydrated() {
+            return Ok(true);
+        }
+        let overlay: LivePointerUpdates = {
+            let mut changes = self.hydration_changes.as_ref()
+                .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
+            if let Some(updates) = changes.as_deref_mut() {
+                updates.clear();
+            }
+            self.write_buf.iter().map(|entry| (entry.key().clone(), entry.value().clone())).collect()
+        };
         let hydrated = DashMap::new();
         for collection in fs::read_dir(&self.root)? {
             let collection = collection?;
@@ -222,6 +248,9 @@ impl IdIndex {
                     continue;
                 }
                 for leaf in fs::read_dir(shard.path())? {
+                    if cancelled() {
+                        return Ok(false);
+                    }
                     let leaf = leaf?;
                     let name = leaf.file_name();
                     let name = name.to_string_lossy();
@@ -230,7 +259,7 @@ impl IdIndex {
                     }
                     let id = decode_id(&name);
                     let key = (coll.clone(), id.clone());
-                    if self.write_buf.contains_key(&key) || rows.contains_key(&id) {
+                    if overlay.contains_key(&key) || rows.contains_key(&id) {
                         continue;
                     }
                     let encoded = self.path(&coll, &id);
@@ -240,7 +269,17 @@ impl IdIndex {
                             fs::read_to_string(&raw)
                         }
                         other => other,
-                    }.with_context(|| format!("hydrate live id {coll}/{id}"))?;
+                    };
+                    // A concurrent delete may remove the file returned by
+                    // read_dir. Its mutation is folded in before publication.
+                    if matches!(&hash, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+                        && self.hydration_changes.as_ref().is_some_and(|updates| {
+                            updates.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key)
+                        })
+                    {
+                        continue;
+                    }
+                    let hash = hash.with_context(|| format!("hydrate live id {coll}/{id}"))?;
                     let hash = hash.trim();
                     anyhow::ensure!(!hash.is_empty(), "empty live id pointer while hydrating {coll}/{id}");
                     rows.insert(id, hash.to_owned());
@@ -248,24 +287,47 @@ impl IdIndex {
             }
             hydrated.insert(coll, rows);
         }
-        for entry in &*self.write_buf {
-            let (coll, id) = entry.key();
-            if let Some(hash) = entry.value() {
-                hydrated.entry(coll.clone()).or_default().insert(id.clone(), hash.clone());
+        for ((coll, id), hash) in overlay {
+            if let Some(hash) = hash {
+                hydrated.entry(coll).or_default().insert(id, hash);
             }
         }
         for rows in &hydrated {
             for (id, hash) in rows.value() {
+                if cancelled() {
+                    return Ok(false);
+                }
                 load_live(rows.key(), id, hash)?;
             }
         }
-        self.hydrated = Some(hydrated);
-        Ok(())
+        let mut changes = self.hydration_changes.as_ref()
+            .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(updates) = changes.as_deref_mut() {
+            for ((coll, id), hash) in updates.drain() {
+                let mut rows = hydrated.entry(coll).or_default();
+                match hash {
+                    Some(hash) => { rows.insert(id, hash); }
+                    None => { rows.remove(&id); }
+                }
+            }
+        }
+        let _ = self.hydrated.set(hydrated);
+        Ok(true)
     }
 
     pub(crate) fn hydrated_hashes(&self, coll: &str) -> Option<Vec<String>> {
-        self.hydrated.as_ref().map(|index| {
+        self.hydrated.get().map(|index| {
             index.get(coll).map(|rows| rows.values().cloned().collect()).unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn live_hashes_snapshot(&self) -> Option<Vec<String>> {
+        self.hydrated.get().map(|index| {
+            let mut hashes = Vec::new();
+            for rows in index {
+                hashes.extend(rows.values().cloned());
+            }
+            hashes
         })
     }
 
@@ -416,7 +478,7 @@ impl IdIndex {
         if let Some(ref mem) = self.mem {
             return mem.get(&(coll.to_string(), id.to_string())).map(|v| v.clone());
         }
-        if let Some(ref hydrated) = self.hydrated {
+        if let Some(hydrated) = self.hydrated.get() {
             return hydrated.get(coll).and_then(|rows| rows.get(id).cloned());
         }
         // Check WAL buffer first — may have an unflushed write or tombstone
@@ -453,10 +515,15 @@ impl IdIndex {
             mem.insert((coll.to_string(), id.to_string()), hash.to_string());
             return Ok(None);
         }
-        if let Some(ref hydrated) = self.hydrated {
+        let mut changes = self.hydration_changes.as_ref().filter(|_| !self.is_hydrated())
+            .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(hydrated) = self.hydrated.get() {
             let mut rows = hydrated.entry(coll.to_owned()).or_default();
             self.write_buf.insert((coll.to_owned(), id.to_owned()), Some(hash.to_owned()));
             return Ok(rows.insert(id.to_owned(), hash.to_owned()));
+        }
+        if let Some(updates) = changes.as_deref_mut() {
+            updates.insert((coll.to_owned(), id.to_owned()), Some(hash.to_owned()));
         }
         // WAL: buffer the update, no disk I/O here
         self.write_buf.insert(
@@ -478,7 +545,7 @@ impl IdIndex {
             ids.sort_unstable();
             return ids;
         }
-        if let Some(ref hydrated) = self.hydrated {
+        if let Some(hydrated) = self.hydrated.get() {
             return hydrated.get(coll).map(|rows| rows.keys().cloned().collect()).unwrap_or_default();
         }
         // Read from disk then overlay WAL (adds buffered writes, removes tombstones)
@@ -551,10 +618,15 @@ impl IdIndex {
             mem.remove(&(coll.to_string(), id.to_string()));
             return Ok(None);
         }
-        if let Some(ref hydrated) = self.hydrated {
+        let mut changes = self.hydration_changes.as_ref().filter(|_| !self.is_hydrated())
+            .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(hydrated) = self.hydrated.get() {
             let mut rows = hydrated.entry(coll.to_owned()).or_default();
             self.write_buf.insert((coll.to_owned(), id.to_owned()), None);
             return Ok(rows.remove(id));
+        }
+        if let Some(updates) = changes.as_deref_mut() {
+            updates.insert((coll.to_owned(), id.to_owned()), None);
         }
         // WAL tombstone: None value means "delete this file on flush"
         self.write_buf.insert((coll.to_string(), id.to_string()), None);
@@ -766,6 +838,45 @@ impl SortedIndexes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_hydration_merges_writes_deletes_and_flush_during_scan() {
+        use std::sync::mpsc::sync_channel;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = super::IdIndex::new(dir.path()).unwrap();
+        index.set("docs", "keep", "original").unwrap();
+        index.set("docs", "delete", "old").unwrap();
+        index.try_flush_write_buf().unwrap();
+        index.prepare_background_hydration();
+        let index = Arc::new(index);
+        let (reached, scan_paused) = sync_channel(0);
+        let (resume, continue_scan) = sync_channel(0);
+        let worker_index = Arc::clone(&index);
+        let worker = std::thread::spawn(move || {
+            let mut paused = false;
+            worker_index.hydrate(|| false, |_, _, _| {
+                if !paused {
+                    reached.send(()).unwrap();
+                    continue_scan.recv().unwrap();
+                    paused = true;
+                }
+                Ok(())
+            }).unwrap()
+        });
+        scan_paused.recv().unwrap();
+        index.set("docs", "keep", "updated").unwrap();
+        index.remove("docs", "delete").unwrap();
+        index.set("docs", "new", "created").unwrap();
+        index.try_flush_write_buf().unwrap();
+        resume.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        assert_eq!(index.list_ids("docs"), vec!["keep", "new"]);
+        assert_eq!(index.get("docs", "keep").as_deref(), Some("updated"));
+        assert_eq!(index.get("docs", "new").as_deref(), Some("created"));
+        assert_eq!(index.get("docs", "delete"), None);
+    }
+
     use super::*;
     use tempfile::tempdir;
 
