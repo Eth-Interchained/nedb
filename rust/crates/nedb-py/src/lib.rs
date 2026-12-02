@@ -7,6 +7,29 @@
 //!
 //! API surface is identical to the v1 bindings so existing Python code works unchanged.
 //! Under the hood, all operations go through nedb_engine::Db (content-addressed DAG).
+//!
+//! ── UPCYCLE S2: two paths, same dir ─────────────────────────────────────
+//!
+//! The engine itself is two-lane: reads resolve through lock-free indexes
+//! and the content-addressed object store while writes commit through the
+//! sequence-ordered write path — a read never queues behind an in-flight
+//! batch inside `Db`. But this binding used to re-serialize those lanes:
+//! every method ran under the CPython GIL for its full duration, so in a
+//! multi-threaded host one long write call froze every other thread —
+//! readers could not even enter the engine until the write returned.
+//!
+//! So every method that touches the engine now releases the GIL
+//! (`py.allow_threads`) around the engine call and re-acquires it only to
+//! convert the owned, `Send` result back to Python objects. That is the
+//! whole split at this layer: the write lane is the thread executing the
+//! write, the read lane is any other thread, both over the same store.
+//! Nothing about the engine changes — writes still serialize among
+//! themselves where the chain requires it, sequence/commit order is
+//! untouched, and AS-OF reads keep pinning their sequence.
+//!
+//! The cheap metadata calls (`head`, `seq`, `encrypted`,
+//! `nesql_dialect`, `request_hydration_checkpoint`) keep the GIL: they
+//! touch no engine traversal, and detaching would cost more than the call.
 
 // pyo3::prelude::* must come first so proc-macro attributes are in scope.
 use pyo3::prelude::*;
@@ -75,10 +98,6 @@ fn register_atexit_flush(py: Python<'_>, weak: Weak<Db>) -> PyResult<()> {
     Ok(())
 }
 
-fn jerr(e: impl std::fmt::Display) -> PyErr {
-    PyRuntimeError::new_err(e.to_string())
-}
-
 fn node_to_json_str(node: &nedb_engine::store::Node) -> String {
     let mut obj = if let Value::Object(m) = &node.data { m.clone() } else { Default::default() };
     obj.insert("_id".into(),   Value::String(node.id.clone()));
@@ -126,8 +145,14 @@ impl NedbCore {
             None => None,
         };
         let encrypted = dek.is_some();
-        let inner = Db::open_managed(std::path::Path::new(path), dek)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        // Opening can scan/repair for seconds on a cold store; that wait is
+        // engine time, so it runs detached like every other engine call.
+        let path_buf = std::path::PathBuf::from(path);
+        let inner = py
+            .allow_threads(move || {
+                Db::open_managed(&path_buf, dek).map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
         // Durability parity with nedbd (2.8.5): periodic WAL + MANIFEST flush, not only at exit.
         if let Some(ms) = Db::embedded_flush_interval_ms() {
             Db::start_manifest_ticker(Arc::clone(&inner), ms);
@@ -152,8 +177,11 @@ impl NedbCore {
 
     // ── Indexes ────────────────────────────────────────────────────────────────
 
-    fn create_index(&self, coll: &str, field: &str, kind: &str) {
-        self.inner.create_sorted_index(coll, field);
+    fn create_index(&self, py: Python<'_>, coll: &str, field: &str, kind: &str) {
+        let inner = Arc::clone(&self.inner);
+        let coll = coll.to_string();
+        let field = field.to_string();
+        py.allow_threads(move || inner.create_sorted_index(&coll, &field));
     }
 
     // ── Writes ─────────────────────────────────────────────────────────────────
@@ -161,63 +189,93 @@ impl NedbCore {
     #[pyo3(signature = (coll, id, doc_json, client=None, nonce=None, idem=None))]
     fn put(
         &self,
+        py: Python<'_>,
         coll: &str, id: &str, doc_json: &str,
         client: Option<&str>, nonce: Option<u64>, idem: Option<String>,
     ) -> PyResult<String> {
-        let doc: Value = serde_json::from_str(doc_json)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let caused_by: Vec<String> = doc.get("caused_by")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        let valid_from = doc.get("valid_from").and_then(|v| v.as_str()).map(str::to_string);
-        let valid_to   = doc.get("valid_to").and_then(|v| v.as_str()).map(str::to_string);
-        self.inner.put(coll, id, doc, caused_by, valid_from, valid_to)
-            .map(|node| node_to_json_str(&node))
-            .map_err(jerr)
+        let inner = Arc::clone(&self.inner);
+        let coll = coll.to_string();
+        let id = id.to_string();
+        let doc_json = doc_json.to_string();
+        // Parse + engine write both run detached: for a large document the
+        // parse alone is real time, and it is part of the write lane's work.
+        py.allow_threads(move || -> Result<String, String> {
+            let doc: Value = serde_json::from_str(&doc_json).map_err(|e| e.to_string())?;
+            let caused_by: Vec<String> = doc.get("caused_by")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let valid_from = doc.get("valid_from").and_then(|v| v.as_str()).map(str::to_string);
+            let valid_to   = doc.get("valid_to").and_then(|v| v.as_str()).map(str::to_string);
+            inner.put(&coll, &id, doc, caused_by, valid_from, valid_to)
+                .map(|node| node_to_json_str(&node))
+                .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
     }
 
     #[pyo3(signature = (coll, id, client=None, nonce=None, idem=None))]
     fn delete(
         &self,
+        py: Python<'_>,
         coll: &str, id: &str,
         client: Option<&str>, nonce: Option<u64>, idem: Option<String>,
     ) -> PyResult<()> {
-        self.inner.delete(coll, id).map(|_| ()).map_err(jerr)
+        let inner = Arc::clone(&self.inner);
+        let coll = coll.to_string();
+        let id = id.to_string();
+        py.allow_threads(move || inner.delete(&coll, &id).map(|_| ()).map_err(|e| e.to_string()))
+            .map_err(PyRuntimeError::new_err)
     }
 
     #[pyo3(signature = (frm, rel, to, client=None, nonce=None))]
     fn link(
         &self,
+        py: Python<'_>,
         frm: &str, rel: &str, to: &str,
         client: Option<&str>, nonce: Option<u64>,
     ) -> PyResult<()> {
+        let inner = Arc::clone(&self.inner);
         let link_id = format!("{}|{}|{}", frm, rel, to);
         let doc = serde_json::json!({"_from": frm, "_rel": rel, "_to": to});
-        self.inner.put("__links__", &link_id, doc, vec![], None, None)
-            .map(|_| ()).map_err(jerr)
+        py.allow_threads(move || {
+            inner.put("__links__", &link_id, doc, vec![], None, None)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
     }
 
     #[pyo3(signature = (frm, rel, to, client=None, nonce=None))]
     fn unlink(
         &self,
+        py: Python<'_>,
         frm: &str, rel: &str, to: &str,
         client: Option<&str>, nonce: Option<u64>,
     ) -> PyResult<()> {
+        let inner = Arc::clone(&self.inner);
         let link_id = format!("{}|{}|{}", frm, rel, to);
-        self.inner.delete("__links__", &link_id).map(|_| ()).map_err(jerr)
+        py.allow_threads(move || {
+            inner.delete("__links__", &link_id).map(|_| ()).map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
     }
 
     // ── Reads ──────────────────────────────────────────────────────────────────
 
     #[pyo3(signature = (coll, id, as_of=None))]
-    fn get(&self, coll: &str, id: &str, as_of: Option<u64>) -> Option<String> {
-        let node = if let Some(seq) = as_of {
-            self.inner.get_as_of(coll, id, seq)
-        } else {
-            self.inner.get(coll, id)
-        };
-        node.as_ref().map(node_to_json_str)
+    fn get(&self, py: Python<'_>, coll: &str, id: &str, as_of: Option<u64>) -> Option<String> {
+        let inner = Arc::clone(&self.inner);
+        let coll = coll.to_string();
+        let id = id.to_string();
+        py.allow_threads(move || {
+            let node = if let Some(seq) = as_of {
+                inner.get_as_of(&coll, &id, seq)
+            } else {
+                inner.get(&coll, &id)
+            };
+            node.as_ref().map(node_to_json_str)
+        })
     }
 
     /// Run **neSQL** — PostgreSQL SQL, or NQL. The parameter is still named
@@ -240,8 +298,8 @@ impl NedbCore {
     /// FROM" would be reproducing, one layer down, the precise experience —
     /// "NEDB does not understand SQL" — that neSQL exists to end.
     #[pyo3(signature = (nql))]
-    fn query(&self, nql: &str) -> PyResult<Vec<String>> {
-        self.nesql(nql)
+    fn query(&self, py: Python<'_>, nql: &str) -> PyResult<Vec<String>> {
+        self.nesql(py, nql)
     }
 
     /// `query()` under the language's own name, for callers who prefer to be
@@ -252,19 +310,26 @@ impl NedbCore {
     /// what a statement means — two would eventually disagree, and a
     /// disagreement about MEANING shows up as nothing rather than as an error.
     #[pyo3(signature = (statement))]
-    fn nesql(&self, statement: &str) -> PyResult<Vec<String>> {
+    fn nesql(&self, py: Python<'_>, statement: &str) -> PyResult<Vec<String>> {
         use nedb_engine::nesql::{route, Dialect};
-        match route(statement).map_err(PyRuntimeError::new_err)? {
-            Dialect::Nql => nql::query(&self.inner, statement)
-                .map(|(rows, _)| rows.into_iter().map(|v| v.to_string()).collect())
-                .map_err(|e| PyRuntimeError::new_err(e.to_string())),
-            Dialect::Sql => {
-                let db = std::sync::Arc::new(self.inner.clone());
-                nedb_engine::pgwire::execute_sql(&db, statement, false)
-                    .map(|d| d.rows.into_iter().map(|v| v.to_string()).collect())
-                    .map_err(PyRuntimeError::new_err)
+        let inner = Arc::clone(&self.inner);
+        let statement = statement.to_string();
+        // The whole execution — NQL evaluation or the pgwire SQL path — is
+        // engine time and runs detached. This is the embedded form of the
+        // pgwire execute path, and it is where a long INSERT batch used to
+        // freeze every reader in the host process.
+        py.allow_threads(move || -> Result<Vec<String>, String> {
+            match route(&statement)? {
+                Dialect::Nql => nql::query(&inner, &statement)
+                    .map(|(rows, _)| rows.into_iter().map(|v| v.to_string()).collect())
+                    .map_err(|e| e.to_string()),
+                Dialect::Sql => {
+                    nedb_engine::pgwire::execute_sql(&inner, &statement, false)
+                        .map(|d| d.rows.into_iter().map(|v| v.to_string()).collect())
+                }
             }
-        }
+        })
+        .map_err(PyRuntimeError::new_err)
     }
 
     /// Which half of neSQL a statement is written in: `"nql"` or `"sql"`.
@@ -280,30 +345,39 @@ impl NedbCore {
     }
 
     #[pyo3(signature = (frm, rel, as_of=None))]
-    fn neighbors(&self, frm: &str, rel: &str, as_of: Option<u64>) -> Vec<String> {
+    fn neighbors(&self, py: Python<'_>, frm: &str, rel: &str, as_of: Option<u64>) -> Vec<String> {
+        let inner = Arc::clone(&self.inner);
         let nql_str = format!(r#"FROM __links__ WHERE _from = "{}" AND _rel = "{}""#, frm, rel);
-        nql::query(&self.inner, &nql_str)
-            .map(|(rows, _)| rows.iter()
-                .filter_map(|r| r.get("_to").and_then(|v| v.as_str()).map(str::to_string))
-                .collect())
-            .unwrap_or_default()
+        py.allow_threads(move || {
+            nql::query(&inner, &nql_str)
+                .map(|(rows, _)| rows.iter()
+                    .filter_map(|r| r.get("_to").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect())
+                .unwrap_or_default()
+        })
     }
 
     #[pyo3(signature = (to, rel, as_of=None))]
-    fn inbound(&self, to: &str, rel: &str, as_of: Option<u64>) -> Vec<String> {
+    fn inbound(&self, py: Python<'_>, to: &str, rel: &str, as_of: Option<u64>) -> Vec<String> {
+        let inner = Arc::clone(&self.inner);
         let nql_str = format!(r#"FROM __links__ WHERE _to = "{}" AND _rel = "{}""#, to, rel);
-        nql::query(&self.inner, &nql_str)
-            .map(|(rows, _)| rows.iter()
-                .filter_map(|r| r.get("_from").and_then(|v| v.as_str()).map(str::to_string))
-                .collect())
-            .unwrap_or_default()
+        py.allow_threads(move || {
+            nql::query(&inner, &nql_str)
+                .map(|(rows, _)| rows.iter()
+                    .filter_map(|r| r.get("_from").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect())
+                .unwrap_or_default()
+        })
     }
 
     // ── Integrity ──────────────────────────────────────────────────────────────
 
-    fn verify(&self) -> bool {
-        let (_, tampered) = self.inner.verify();
-        tampered.is_empty()
+    fn verify(&self, py: Python<'_>) -> bool {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(move || {
+            let (_, tampered) = inner.verify();
+            tampered.is_empty()
+        })
     }
 
     fn head(&self) -> String { self.inner.head() }
@@ -312,20 +386,26 @@ impl NedbCore {
         self.inner.seq.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn flush(&self) { self.inner.flush_all(); }
+    fn flush(&self, py: Python<'_>) {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(move || inner.flush_all());
+    }
 
     // ── tip / changefeed ─────────────────────────────────────────────────────────
 
     /// The tip — the most recent write (latest node) as a JSON string, or None if
     /// the database is empty. The cheap "give me the latest write" primitive.
-    fn tip(&self) -> Option<String> {
-        self.inner.tip().as_ref().map(node_to_json_str)
+    fn tip(&self, py: Python<'_>) -> Option<String> {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(move || inner.tip().as_ref().map(node_to_json_str))
     }
 
     /// Collection-local tip — the most recent write into `coll`, or None. Lets a
     /// consumer resume one chain (blocks / tx / utxo) without filtering global tip.
-    fn tip_collection(&self, coll: &str) -> Option<String> {
-        self.inner.tip_collection(coll).as_ref().map(node_to_json_str)
+    fn tip_collection(&self, py: Python<'_>, coll: &str) -> Option<String> {
+        let inner = Arc::clone(&self.inner);
+        let coll = coll.to_string();
+        py.allow_threads(move || inner.tip_collection(&coll).as_ref().map(node_to_json_str))
     }
 
     /// Changefeed page after `after_seq` (exclusive), up to `limit` nodes (0 = the
@@ -333,27 +413,33 @@ impl NedbCore {
     /// `{nodes, from_seq, to_seq, head_seq, has_more}`. Page while `has_more`,
     /// advancing your cursor to `to_seq`, then attach to the live subscribe edge.
     #[pyo3(signature = (after_seq, limit=0))]
-    fn since(&self, after_seq: u64, limit: usize) -> String {
-        let b = self.inner.since(after_seq, limit);
-        let nodes: Vec<Value> = b.nodes.iter()
-            .filter_map(|n| serde_json::from_str::<Value>(&node_to_json_str(n)).ok())
-            .collect();
-        serde_json::json!({
-            "nodes": nodes, "from_seq": b.from_seq, "to_seq": b.to_seq,
-            "head_seq": b.head_seq, "has_more": b.has_more
-        }).to_string()
+    fn since(&self, py: Python<'_>, after_seq: u64, limit: usize) -> String {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(move || {
+            let b = inner.since(after_seq, limit);
+            let nodes: Vec<Value> = b.nodes.iter()
+                .filter_map(|n| serde_json::from_str::<Value>(&node_to_json_str(n)).ok())
+                .collect();
+            serde_json::json!({
+                "nodes": nodes, "from_seq": b.from_seq, "to_seq": b.to_seq,
+                "head_seq": b.head_seq, "has_more": b.has_more
+            }).to_string()
+        })
     }
 
     /// Replication readiness as a JSON string: `{scan_complete, tip_seq,
     /// indexed_seq_min, indexed_seq_max, indexed_count}`. Wait for
     /// `scan_complete == true` before trusting historical `since()` catch-up.
-    fn scan_status(&self) -> String {
-        let s = self.inner.scan_status();
-        serde_json::json!({
-            "scan_complete": s.scan_complete, "seq_index_ready": s.seq_index_ready, "tip_seq": s.tip_seq,
-            "indexed_seq_min": s.indexed_seq_min, "indexed_seq_max": s.indexed_seq_max,
-            "indexed_count": s.indexed_count
-        }).to_string()
+    fn scan_status(&self, py: Python<'_>) -> String {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(move || {
+            let s = inner.scan_status();
+            serde_json::json!({
+                "scan_complete": s.scan_complete, "seq_index_ready": s.seq_index_ready, "tip_seq": s.tip_seq,
+                "indexed_seq_min": s.indexed_seq_min, "indexed_seq_max": s.indexed_seq_max,
+                "indexed_count": s.indexed_count
+            }).to_string()
+        })
     }
 }
 

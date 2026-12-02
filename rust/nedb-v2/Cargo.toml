@@ -1,6 +1,6 @@
 [package]
 name        = "nedb-engine"
-version     = "20.23.24"
+version     = "30.10.90"
 edition     = "2021"
 description = "NEDB v2 — content-addressed DAG storage engine with NQL and HTTP server (nedbd binary). Opt-in boot hydration (NITRO_NEDB_HYDRATION=true) materializes live collections in RAM at open for millisecond reads."
 license     = "BUSL-1.1"
@@ -31,12 +31,20 @@ default = []
 # deployments do not want either. Enable with --features cast, then start the
 # daemon with --cast (or NEDBD_CAST=1).
 cast = ["dep:nedb-cast-slm"]
+# Batch BLAKE2b verification on a GPU via OpenCL (upcycling S5, see
+# src/verify.rs). OFF by default and purely additive: the OpenCL
+# runtime is dlopen'ed at detection time, so even with the feature on,
+# a machine without a usable GPU runs the identical CPU path.
+gpu-verify = ["dep:libloading"]
 
 [dependencies]
 # Natural-language planning (optional, feature = "cast").
 # nedb-cast-slm has an EMPTY dependency tree by design, so enabling this adds
 # exactly one crate and no transitive surface.
 nedb-cast-slm = { version = "10.30", optional = true }
+# Dynamic loading for the optional OpenCL verify backend: no
+# link-time OpenCL dependency, detection is a runtime dlopen.
+libloading = { version = "0.8", optional = true }
 
 # Storage
 serde        = { version = "1", features = ["derive"] }
@@ -46,6 +54,9 @@ aes-gcm      = "0.10"
 sha2         = "0.10"
 hex          = "0.4"
 chrono       = { version = "0.4", default-features = false, features = ["std"] }
+# Bulk CSV ingest (src/ingest.rs) — the nedb-writer mapping/CSV surface, in-core.
+csv          = "1"
+toml         = "0.8"
 
 # Concurrency
 dashmap      = "5"

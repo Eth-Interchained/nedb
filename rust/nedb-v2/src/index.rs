@@ -226,10 +226,25 @@ impl IdIndex {
 
     /// Build a live-id snapshot and merge writes that overlapped the scan.
     /// Copies the initial write buffer so its flush may proceed independently.
+    ///
+    /// The verify+load stage fans out across cores: the per-object work
+    /// behind `load_live` is read + BLAKE2b verify + decode of one
+    /// immutable object — a pure function of its file — and loaders only
+    /// publish into lock-free state. `load_live` is the seam where an
+    /// alternative verify backend plugs in (S5's GPU verifier replaces
+    /// the per-object read+verify behind this callback); this loop owns
+    /// scheduling only, never verification itself.
+    ///
+    /// Fail-closed is unchanged from the serial pass: the first load
+    /// error aborts hydration and `verified` is set only after every
+    /// live object loaded, so the resident set published is exactly the
+    /// serial pass's set. Cancellation still reports Ok(false) with
+    /// `verified` unset; objects already loaded stay cached for the
+    /// next pass, as before.
     pub(crate) fn hydrate(
         &self,
-        cancelled: impl Fn() -> bool,
-        mut load_live: impl FnMut(&str, &str, &str) -> Result<()>,
+        cancelled: impl Fn() -> bool + Sync,
+        load_live: impl Fn(&str, &str, &str) -> Result<()> + Sync,
     ) -> Result<bool> {
         if self.is_hydrated() {
             return Ok(true);
@@ -237,16 +252,32 @@ impl IdIndex {
         if !self.pointers_ready() && !self.load_pointers(&cancelled)? {
             return Ok(false);
         }
-        // Snapshot one collection at a time; never hold a live index guard
-        // while waiting for disk or for a foreground query.
+        // Snapshot the whole work list up front; never hold a live index
+        // guard while waiting for disk or for a foreground query.
         let index = self.hydrated.get().expect("live pointer index");
-        let collections: Vec<_> = index.iter().map(|entry| entry.key().clone()).collect();
-        for coll in collections {
-            let rows = index.get(&coll).map(|rows| rows.clone()).unwrap_or_default();
-            for (id, hash) in rows {
-                if cancelled() { return Ok(false); }
-                load_live(&coll, &id, &hash)?;
+        let mut work: Vec<(String, String, String)> = Vec::new();
+        for entry in index.iter() {
+            for (id, hash) in entry.value() {
+                work.push((entry.key().clone(), id.clone(), hash.clone()));
             }
+        }
+        let stopped = AtomicBool::new(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        use rayon::prelude::*;
+        #[cfg(target_arch = "wasm32")]
+        use crate::rayon_compat::prelude::*;
+        work.par_iter().try_for_each(|(coll, id, hash)| -> Result<()> {
+            if stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if cancelled() {
+                stopped.store(true, Ordering::Release);
+                return Ok(());
+            }
+            load_live(coll, id, hash)
+        })?;
+        if stopped.load(Ordering::Acquire) {
+            return Ok(false);
         }
         self.verified.store(true, Ordering::Release);
         Ok(true)
@@ -271,7 +302,12 @@ impl IdIndex {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.into()),
             };
-            let mut rows = BTreeMap::new();
+            // Collect this collection's leaves in walk order, fan the
+            // file reads out across cores, then merge serially in the
+            // same order: every skip/error decision below is the serial
+            // pass's, evaluated at the same point relative to the
+            // accumulating rows, so the published snapshot is identical.
+            let mut leaves: Vec<(String, PathBuf, PathBuf)> = Vec::new();
             for shard in shards {
                 let shard = shard?;
                 if !shard.file_type()?.is_dir() {
@@ -288,32 +324,47 @@ impl IdIndex {
                         continue;
                     }
                     let id = decode_id(&name);
-                    let key = (coll.clone(), id.clone());
-                    if overlay.contains_key(&key) || rows.contains_key(&id) {
-                        continue;
-                    }
                     let encoded = self.path(&coll, &id);
                     let raw = self.raw_path(&coll, &id);
-                    let hash = match fs::read_to_string(&encoded) {
+                    leaves.push((id, encoded, raw));
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            use rayon::prelude::*;
+            #[cfg(target_arch = "wasm32")]
+            use crate::rayon_compat::prelude::*;
+            let reads: Vec<std::io::Result<String>> = leaves.par_iter()
+                .map(|(_, encoded, raw)| {
+                    match fs::read_to_string(encoded) {
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound && raw != encoded => {
-                            fs::read_to_string(&raw)
+                            fs::read_to_string(raw)
                         }
                         other => other,
-                    };
-                    // A concurrent delete may remove the file returned by
-                    // read_dir. Its mutation is folded in before publication.
-                    if matches!(&hash, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-                        && self.hydration_changes.as_ref().is_some_and(|updates| {
-                            updates.lock().unwrap_or_else(|p| p.into_inner()).writes.contains_key(&key)
-                        })
-                    {
-                        continue;
                     }
-                    let hash = hash.with_context(|| format!("hydrate live id {coll}/{id}"))?;
-                    let hash = hash.trim();
-                    anyhow::ensure!(!hash.is_empty(), "empty live id pointer while hydrating {coll}/{id}");
-                    rows.insert(id, hash.to_owned());
+                })
+                .collect();
+            let mut rows = BTreeMap::new();
+            for ((id, _, _), hash) in leaves.into_iter().zip(reads) {
+                if cancelled() {
+                    return Ok(false);
                 }
+                let key = (coll.clone(), id.clone());
+                if overlay.contains_key(&key) || rows.contains_key(&id) {
+                    continue;
+                }
+                // A concurrent delete may remove the file returned by
+                // read_dir. Its mutation is folded in before publication.
+                if matches!(&hash, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+                    && self.hydration_changes.as_ref().is_some_and(|updates| {
+                        updates.lock().unwrap_or_else(|p| p.into_inner()).writes.contains_key(&key)
+                    })
+                {
+                    continue;
+                }
+                let hash = hash.with_context(|| format!("hydrate live id {coll}/{id}"))?;
+                let hash = hash.trim();
+                anyhow::ensure!(!hash.is_empty(), "empty live id pointer while hydrating {coll}/{id}");
+                rows.insert(id, hash.to_owned());
             }
             hydrated.insert(coll, rows);
         }
@@ -753,6 +804,25 @@ impl SortedIndexes {
         }
     }
 
+    /// Insert many (value, hash) mappings for one (coll, field) under a
+    /// single index lock, in caller order. Semantically identical to
+    /// calling `insert` for each entry in order — bucket push order, and
+    /// therefore ORDER BY tie order, is preserved — but a batch writer
+    /// pays the DashMap lock and the key clones once per (coll, field)
+    /// group instead of once per document.
+    pub fn insert_batch(&self, coll: &str, field: &str, entries: &[(&Value, &str)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let key = (coll.to_string(), field.to_string());
+        if let Some(mut idx) = self.inner.get_mut(&key) {
+            for (value, hash) in entries {
+                let ov = OrderedValue::from(*value);
+                idx.entry(ov).or_default().push(hash.to_string());
+            }
+        }
+    }
+
     /// Remove a hash from the index (on overwrite/delete of a doc version).
     pub fn remove(&self, coll: &str, field: &str, value: &Value, hash: &str) {
         let key = (coll.to_string(), field.to_string());
@@ -915,12 +985,15 @@ mod tests {
         let (resume, continue_scan) = sync_channel(0);
         let worker_index = Arc::clone(&index);
         let worker = std::thread::spawn(move || {
-            let mut paused = false;
+            // Loaders now run in parallel: exactly one invocation performs
+            // the rendezvous (atomically claimed), the rest pass through —
+            // the interleaving this test choreographs is unchanged.
+            let paused = std::sync::atomic::AtomicBool::new(false);
+            let continue_scan = std::sync::Mutex::new(continue_scan);
             worker_index.hydrate(|| false, |_, _, _| {
-                if !paused {
+                if !paused.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     reached.send(()).unwrap();
-                    continue_scan.recv().unwrap();
-                    paused = true;
+                    continue_scan.lock().unwrap().recv().unwrap();
                 }
                 Ok(())
             }).unwrap()

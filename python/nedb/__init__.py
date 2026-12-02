@@ -21,6 +21,7 @@ as ``nedb._native`` (``nedb.__has_native__`` reports whether it loaded).
 from __future__ import annotations
 
 from .engine import NEDB, PreconditionFailed
+from .ingest import ingest_csv, ingest_csv_text, IngestError
 from .log import Op, OpLog, ReplayError
 from .client import (
     NedbClient, op_put, op_del,
@@ -106,4 +107,4 @@ __all__ = [
     "verify_proof", "fold_head",
     "_native", "__has_native__",
 ]
-__version__ = "20.23.24"
+__version__ = "30.10.90"

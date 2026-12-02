@@ -27,6 +27,19 @@ Plus DAG-native extras the other backends don't have:
     scan_status()  — replication readiness
     flush()        — durable flush
 
+Two paths (UPCYCLE S2): this backend adds no lock of its own, and the
+native binding releases the GIL around every engine call, so on a
+multi-threaded host the read path and the write path are separate
+lanes over the same store: a long write executing inside the engine
+does not freeze reads issued from other threads. Reads observe the
+last committed state; `as_of` reads pin their sequence and are
+unaffected by writes in flight. Writes still serialize among
+themselves inside the engine — sequence and commit order are the
+chain's, unchanged. The v1 in-process engine makes the same split
+explicitly (writers via `nedb.concurrent.Sequencer`, lock-free MVCC
+reads); this backend inherits it from the binding instead of
+re-implementing it. Pinned by tests/test_dag_two_paths.py.
+
 © INTERCHAINED LLC × Claude Sonnet 4.6
 """
 from __future__ import annotations
