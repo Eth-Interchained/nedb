@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use anyhow::Result;
 use dashmap::DashMap;
 use serde_json::Value;
@@ -127,6 +127,10 @@ pub struct Db {
     /// integrity operations continue to use the authoritative object store.
     hydrated_live:      Option<DashMap<String, Node>>,
     hydration_service:  Option<HydrationService>,
+    /// Batch BLAKE2b verify backend resolved at open (upcycling S5):
+    /// CPU by default, GPU when detected and requested. Resolution is
+    /// total — opening a Db can never fail because of it.
+    verify_backend:     crate::verify::VerifyBackendHandle,
     /// Deleted id → its tombstone hash. The GRAVEYARD.
     ///
     /// `id_index` answers "what is the current version of this key?", so a
@@ -223,6 +227,8 @@ impl Db {
             id_index:       IdIndex::in_memory(),
             hydrated_live:  None,
             hydration_service: None,
+            verify_backend: crate::verify::select_verify_backend(
+                crate::verify::VerifyPreference::from_env()),
             del_index:      IdIndex::in_memory(),
             sorted_indexes: SortedIndexes::new(),
             graph:          GraphStore::in_memory(),
@@ -326,6 +332,8 @@ impl Db {
             id_index,
             hydrated_live: None,
             hydration_service: None,
+            verify_backend: crate::verify::select_verify_backend(
+                crate::verify::VerifyPreference::from_env()),
             del_index,
             sorted_indexes,
             graph,
@@ -459,11 +467,13 @@ impl Db {
         true
     }
 
-    fn run_hydration_pass(&self, cancelled: impl Fn() -> bool, refresh: bool) -> Result<()> {
+    fn run_hydration_pass(&self, cancelled: impl Fn() -> bool + Sync, refresh: bool) -> Result<()> {
         let mut published_now = false;
         if !self.id_index.is_hydrated() {
             let Some(live) = &self.hydrated_live else { return Ok(()) };
-            let mut checked = 0;
+            // Loads now run in parallel (see IdIndex::hydrate), so the
+            // progress counter is atomic; the yield cadence is unchanged.
+            let checked = AtomicUsize::new(0);
             let service = self.hydration_service.as_ref().expect("checkpoint service");
             let yield_to_reads = || {
                 while self.id_index.pointers_ready() && service.foreground_scans.load(Ordering::Acquire) != 0 {
@@ -484,8 +494,7 @@ impl Db {
                     }
                 };
                 live.insert(hash.to_owned(), node);
-                checked += 1;
-                if checked % 128 == 0 {
+                if checked.fetch_add(1, Ordering::Relaxed) % 128 == 0 {
                     std::thread::yield_now();
                 }
                 Ok(())
@@ -1190,9 +1199,13 @@ impl Db {
     }
 
     /// Batch put: write N documents in parallel, preserving monotonic seq ordering.
-    /// Pre-allocates N seq numbers atomically, then parallelises object writes and
-    /// id-index updates via Rayon. Each op is independent — safe to parallelise.
-    /// Returns nodes in input order with assigned seq numbers.
+    /// Pre-allocates N seq numbers atomically, then parallelises prev resolution,
+    /// object writes (hash + serialize + store), id-index updates, and the
+    /// seq-index/causal-graph tail via Rayon. Sorted-index inserts are grouped
+    /// per (coll, field) to keep bucket order identical to sequential inserts,
+    /// and the Merkle head is extended once for the whole batch under a single
+    /// lock (see `update_head_batch`). Each op is independent — safe to
+    /// parallelise. Returns nodes in input order with assigned seq numbers.
     pub fn put_batch(
         &self,
         ops: Vec<(String, String, Value, Vec<String>, Option<String>, Option<String>)>,
@@ -1225,33 +1238,42 @@ impl Db {
         let base_seq = self.seq.fetch_add(n, Ordering::SeqCst);
         let ts = now();
 
-        // Build nodes with assigned seq numbers
+        // Build nodes with assigned seq numbers. Assembly is moves only;
+        // the per-op lookups happen in the parallel pass below.
         let index_live = !self.sorted_indexes.is_empty();
         let mut nodes: Vec<Node> = ops.into_iter().enumerate().map(|(i, (coll, id, data, caused_by, valid_from, valid_to))| {
-            let prev = self.id_index.get(&coll, &id);
-            // Parity with put(): drop the superseded version's values from any
-            // sorted indexes, so top-k never returns stale hashes after a batch
-            // update. Without this, batch updates left the old version's index
-            // entries in place — ORDER BY surfaced superseded rows alongside
-            // current ones. Only pay the old-object read when an index exists.
+            Node {
+                id, coll, seq: base_seq + i as u64,
+                data, prev: None, caused_by,
+                ts, valid_from, valid_to,
+                hash: String::new(),
+            }
+        }).collect();
+
+        // Parallel prev resolution. Publishing has not started, so every
+        // op reads the same pre-batch id-index state the old sequential
+        // build read, and resolves the identical `prev`. Parity with
+        // put(): drop the superseded version's values from any sorted
+        // indexes, so top-k never returns stale hashes after a batch
+        // update. Only pay the old-object read when an index exists.
+        // The id-index, object store and sorted indexes are all
+        // DashMap-backed, and removing a given hash is idempotent, so
+        // duplicate ids in one batch remove exactly the entries the
+        // sequential build removed.
+        nodes.par_iter_mut().for_each(|node| {
+            node.prev = self.id_index.get(&node.coll, &node.id);
             if index_live {
-                if let Some(old_hash) = &prev {
+                if let Some(old_hash) = &node.prev {
                     if let Ok(old_node) = self.objects.read(old_hash) {
                         if let Value::Object(ref obj) = old_node.data {
                             for (field, value) in obj {
-                                self.sorted_indexes.remove(&coll, field, value, old_hash);
+                                self.sorted_indexes.remove(&node.coll, field, value, old_hash);
                             }
                         }
                     }
                 }
             }
-            Node {
-                id, coll, seq: base_seq + i as u64,
-                data, prev, caused_by,
-                ts, valid_from, valid_to,
-                hash: String::new(),
-            }
-        }).collect();
+        });
 
         // Parallel object writes (content-addressed, idempotent, safe to parallelise)
         let write_errors: Vec<anyhow::Error> = nodes.par_iter_mut()
@@ -1265,28 +1287,118 @@ impl Db {
             .collect();
         if let Some(e) = index_errors.into_iter().next() { return Err(e); }
 
-        // Sorted indexes + causal graph (sequential — small overhead, usually no indexes)
-        for node in &nodes {
+        // seq_index + causal graph in parallel: both are DashMap-backed
+        // and keyed independently per node, so insertion order among
+        // nodes is unobservable.
+        nodes.par_iter().for_each(|node| {
             self.seq_index.insert(node.seq, node.hash.clone());
-            if let Value::Object(ref obj) = node.data {
-                for (field, value) in obj {
-                    if self.sorted_indexes.has(&node.coll, field) {
-                        self.sorted_indexes.insert(&node.coll, field, value, &node.hash);
-                    }
-                }
-            }
             for cause in &node.caused_by {
                 self.graph.add_edge(&node.hash, "caused_by", cause).ok();
                 self.graph.add_edge(cause, "caused_by_rev", &node.hash).ok();
             }
+        });
+
+        // Sorted-index inserts, grouped by (coll, field): one index lock
+        // per group with entries pushed in batch input order, so bucket
+        // order (ORDER BY tie order) is identical to the old per-node
+        // sequential inserts — without a lock and two key clones per
+        // document. The indexed (coll, field) set is resolved once per
+        // batch instead of once per document.
+        if index_live {
+            let mut pairs: std::collections::HashSet<(&str, &str)> =
+                std::collections::HashSet::new();
+            for node in &nodes {
+                if let Value::Object(ref obj) = node.data {
+                    for field in obj.keys() {
+                        pairs.insert((node.coll.as_str(), field.as_str()));
+                    }
+                }
+            }
+            pairs.retain(|(coll, field)| self.sorted_indexes.has(coll, field));
+            if !pairs.is_empty() {
+                let mut groups: std::collections::HashMap<(&str, &str), Vec<(&Value, &str)>> =
+                    std::collections::HashMap::new();
+                for node in &nodes {
+                    if let Value::Object(ref obj) = node.data {
+                        for (field, value) in obj {
+                            let pair = (node.coll.as_str(), field.as_str());
+                            if pairs.contains(&pair) {
+                                groups
+                                    .entry(pair)
+                                    .or_default()
+                                    .push((value, node.hash.as_str()));
+                            }
+                        }
+                    }
+                }
+                for ((coll, field), entries) in &groups {
+                    self.sorted_indexes.insert_batch(coll, field, entries);
+                }
+            }
         }
 
-        // Single Merkle head update for the whole batch (chain all hashes)
-        for node in &nodes {
-            self.update_head(&node.coll, node.seq, &node.hash);
-        }
+        // One Merkle head extension for the whole batch (chain all
+        // hashes under a single lock — see update_head_batch).
+        self.update_head_batch(&nodes);
 
         Ok(nodes)
+    }
+
+    /// Extend the Merkle head with a whole batch of writes, in seq
+    /// order, under ONE head lock. `put_batch` uses this instead of
+    /// calling `update_head` per node: the chained hashes follow the
+    /// identical recurrence in the identical order, so the resulting
+    /// head and tips equal the per-node sequence of calls whenever no
+    /// other writer interleaves — and under concurrency the chain
+    /// remains arrival-ordered per `update_head`'s contract, with the
+    /// batch arriving as one contiguous run. That is what "the batch
+    /// commits as one step" means for the chain: its contribution is
+    /// never interleaved with another writer's.
+    ///
+    /// Tip pointers settle by highest seq (the `update_head` rule):
+    /// within a seq-ascending batch only the last node can settle the
+    /// global tip, and only each collection's last node can settle
+    /// that collection's tip, so settling from those nodes alone
+    /// yields the identical final tips.
+    fn update_head_batch(&self, nodes: &[Node]) {
+        use blake2::{Blake2b512, Digest};
+        if nodes.is_empty() {
+            return;
+        }
+        {
+            let mut head = self.head.write();
+            for node in nodes {
+                let mut h = Blake2b512::new();
+                h.update(head.as_bytes());
+                h.update(node.seq.to_le_bytes());
+                h.update(node.hash.as_bytes());
+                *head = hex::encode(&h.finalize()[..32]);
+            }
+        }
+        let last = &nodes[nodes.len() - 1];
+        {
+            let mut tip = self.tip_hash.write();
+            if last.seq >= tip.0 {
+                *tip = (last.seq, last.hash.clone());
+            }
+        }
+        let mut last_by_coll: std::collections::HashMap<&str, &Node> =
+            std::collections::HashMap::new();
+        for node in nodes {
+            last_by_coll.insert(node.coll.as_str(), node);
+        }
+        for (coll, node) in last_by_coll {
+            self.coll_tip_hash
+                .entry(coll.to_string())
+                .and_modify(|t| {
+                    if node.seq >= t.0 {
+                        *t = (node.seq, node.hash.clone());
+                    }
+                })
+                .or_insert_with(|| (node.seq, node.hash.clone()));
+        }
+        // Mark dirty — background ticker will flush to MANIFEST (no I/O on write path)
+        self.manifest_dirty.store(true, Ordering::Release);
     }
 
     /// Update the running Merkle head with a new write. O(1); no file I/O — the
@@ -1911,6 +2023,22 @@ impl Db {
     }
 
     /// Verify tamper-evidence of all objects.
+    /// The verify-backend resolution for this Db (upcycling S5):
+    /// what was requested, what actually runs, and whether an
+    /// explicit GPU request fell back to CPU.
+    pub fn verify_backend_report(&self) -> &crate::verify::VerifyBackendReport {
+        &self.verify_backend.report
+    }
+
+    /// Batch-verify object contents against their expected hashes on
+    /// the resolved backend. Verdicts are definitional —
+    /// `blake2b(content) == expected_hash` per item, in order — on
+    /// every backend; this is the seam the parallel hydration verify
+    /// stage (S4) composes with.
+    pub fn verify_object_batch(&self, items: &[crate::verify::VerifyItem]) -> Vec<bool> {
+        self.verify_backend.verify_batch(items)
+    }
+
     pub fn verify(&self) -> (usize, Vec<String>) {
         self.objects.verify_all()
     }
@@ -2990,6 +3118,44 @@ mod tests_v2 {
         assert_eq!(asc.len(), 1, "stale index entry for the superseded version must be gone");
         assert_eq!(asc[0].data["height"], 99);
         assert_eq!(asc[0].id, "x");
+    }
+
+    /// S3: put_batch extends the Merkle head by exactly the per-node
+    /// recurrence (recomputed independently here from the returned
+    /// nodes), settles tips on each collection's highest-seq node, and
+    /// leaves the chain verifiable — the batch is one chain step, just
+    /// computed under one lock.
+    #[test]
+    fn put_batch_head_matches_per_node_recurrence() {
+        use blake2::{Blake2b512, Digest};
+        let db = Db::in_memory();
+        // Register both collections first: registration writes its own
+        // META nodes into the chain, so the recurrence below must start
+        // from the head AFTER registration, over a batch that touches
+        // only already-known collections.
+        db.put_batch(vec![
+            ("a".into(), "seed".into(), serde_json::json!({"n": 0}), vec![], None, None),
+            ("b".into(), "seed".into(), serde_json::json!({"n": 0}), vec![], None, None),
+        ]).unwrap();
+        let genesis = db.head();
+        let nodes = db.put_batch(vec![
+            ("a".into(), "x".into(), serde_json::json!({"n": 1}), vec![], None, None),
+            ("a".into(), "y".into(), serde_json::json!({"n": 2}), vec![], None, None),
+            ("b".into(), "z".into(), serde_json::json!({"n": 3}), vec!["cause-1".into()], None, None),
+        ]).unwrap();
+        let mut head = genesis;
+        for node in &nodes {
+            let mut h = Blake2b512::new();
+            h.update(head.as_bytes());
+            h.update(node.seq.to_le_bytes());
+            h.update(node.hash.as_bytes());
+            head = hex::encode(&h.finalize()[..32]);
+        }
+        assert_eq!(db.head(), head);
+        assert_eq!(db.tip().unwrap().hash, nodes[2].hash);
+        assert_eq!(db.tip_collection("a").unwrap().hash, nodes[1].hash);
+        let (checked, bad) = db.verify();
+        assert!(checked >= 3 && bad.is_empty(), "verify: {} {:?}", checked, bad);
     }
 
     /// Updates without any sorted index must keep full version-chain semantics
