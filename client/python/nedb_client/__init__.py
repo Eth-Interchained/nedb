@@ -16,5 +16,5 @@ Usage:
 
 from .client import NedbClient, NedbError
 
-__version__ = "30.10.90"
+__version__ = "30.10.901030"
 __all__ = ["NedbClient", "NedbError"]
