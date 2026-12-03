@@ -90,6 +90,55 @@ impl Scan {
     }
 }
 
+/// A plain live relation on the right of a join. Delay reading documents
+/// until the executor knows whether it needs a scan or indexed candidates.
+pub(crate) struct LiveJoinInput {
+    db: std::sync::Arc<Db>,
+    scan: Scan,
+    rows: Option<std::vec::IntoIter<Value>>,
+}
+
+impl LiveJoinInput {
+    pub(crate) fn new(db: std::sync::Arc<Db>, scan: Scan) -> Self {
+        debug_assert!(scan.is_plain());
+        Self { db, scan, rows: None }
+    }
+}
+
+impl crate::sqlselect::Relation for LiveJoinInput {
+    fn next_row(&mut self) -> anyhow::Result<Option<Value>> {
+        let rows = self.rows.get_or_insert_with(|| read_json(&self.db, &self.scan).into_iter());
+        Ok(rows.next())
+    }
+
+    fn can_probe(&self, field: &str) -> bool {
+        field == "_id" || (field != "id" && !field.starts_with('_') && !field.contains('.')
+            && self.db.has_sorted_index(&self.scan.coll, field))
+    }
+
+    fn probe(&self, field: &str, values: &[Value]) -> Option<Vec<Value>> {
+        let mut strings = std::collections::BTreeSet::new();
+        for value in values.iter().filter(|v| !v.is_null()) {
+            let key = value.as_str()?;
+            // SQL also compares some strings equal to numbers, booleans or
+            // rendered arrays/objects. A typed secondary index cannot cover
+            // all those representations. The document id itself is a string.
+            if field != "_id" && (key.parse::<f64>().is_ok() || matches!(key, "t" | "f")
+                || key.starts_with('{') || key.starts_with('[')) { return None; }
+            strings.insert(key);
+        }
+        let coll = &self.scan.coll;
+        let mut nodes: Vec<Node> = if field == "_id" {
+            strings.into_iter().filter_map(|id| self.db.get(coll, id)).collect()
+        } else {
+            let keys = strings.into_iter().map(|s| Value::String(s.into())).collect::<Vec<_>>();
+            self.db.index_lookup(coll, field, &keys)?
+        };
+        nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Some(nodes.iter().map(crate::nql::node_to_json).collect())
+    }
+}
+
 /// The cap NQL used, preserved so a migrated query answers identically.
 pub const DEFAULT_TRACE_LIMIT: usize = 1000;
 

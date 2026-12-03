@@ -1,0 +1,49 @@
+# nedb-writer mapping: checkout_saleitem (OpenSalon checkout.SaleItem)
+table = "checkout_saleitem"
+
+[[columns]]
+csv = "id"
+column = "id"
+type = "id"
+
+[[columns]]
+csv = "sale_id"
+column = "sale_id"
+type = "int"
+
+[[columns]]
+csv = "kind"
+column = "kind"
+type = "text"
+
+[[columns]]
+csv = "service_id"
+column = "service_id"
+type = "int"
+nullable = true
+
+[[columns]]
+csv = "product_id"
+column = "product_id"
+type = "int"
+nullable = true
+
+[[columns]]
+csv = "description"
+column = "description"
+type = "text"
+
+[[columns]]
+csv = "quantity"
+column = "quantity"
+type = "int"
+
+[[columns]]
+csv = "unit_price"
+column = "unit_price"
+type = "decimal"
+
+[[columns]]
+csv = "discount_amount"
+column = "discount_amount"
+type = "decimal"
