@@ -1,0 +1,42 @@
+# nedb-writer mapping: checkout_payment (OpenSalon checkout.Payment)
+table = "checkout_payment"
+
+[[columns]]
+csv = "id"
+column = "id"
+type = "id"
+
+[[columns]]
+csv = "sale_id"
+column = "sale_id"
+type = "int"
+
+[[columns]]
+csv = "method"
+column = "method"
+type = "text"
+
+[[columns]]
+csv = "amount"
+column = "amount"
+type = "decimal"
+
+[[columns]]
+csv = "status"
+column = "status"
+type = "text"
+
+[[columns]]
+csv = "provider_reference"
+column = "provider_reference"
+type = "text"
+
+[[columns]]
+csv = "created_at"
+column = "created_at"
+type = "timestamp"
+
+[[columns]]
+csv = "updated_at"
+column = "updated_at"
+type = "timestamp"

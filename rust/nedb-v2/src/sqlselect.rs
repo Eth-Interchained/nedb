@@ -3188,6 +3188,10 @@ pub trait Relation {
     /// The next row, or `None` when exhausted.
     fn next_row(&mut self) -> Result<Option<Value>>;
 
+    /// An optional storage index can narrow a join input before its first pull.
+    fn can_probe(&self, _field: &str) -> bool { false }
+    fn probe(&self, _field: &str, _values: &[Value]) -> Option<Vec<Value>> { None }
+
     /// Exact row count when the source knows it, `None` when it does not.
     fn size_hint(&self) -> Option<usize> {
         None
@@ -3573,7 +3577,41 @@ fn execute_inner<'a>(
         }
 
         let right_rel = fetch(&join.table, resolve, ctx)?;
-        let right_all = drain(right_rel)?;
+        let keys = sqljoin::hash_keys(join.on.as_ref(), &left_bindings, &rb);
+        // A small driving side can supply the complete set of lookup keys.
+        // RIGHT/FULL need unmatched right rows. LIMIT keeps its streaming path.
+        let mut indexed = None;
+        if exec == JoinExec::Auto && budget.is_none()
+            && matches!(join.kind, JoinKind::Inner | JoinKind::Left)
+            && left_src.hint().is_some_and(|count| count <= 32)
+        {
+            for (left_key, right_key) in &keys {
+                let (Expr::Column { .. }, Expr::Column { name, .. }) = (left_key, right_key) else { continue };
+                if !right_rel.can_probe(name) { continue; }
+                let mut buffered = Vec::new();
+                let mut values = Vec::new();
+                while let Some(row) = left_src.next_left()? {
+                    values.push(eval(left_key, &bind(&row, ctx))?);
+                    buffered.push(row);
+                }
+                if ji == 0 {
+                    if let Some((pulled, kept)) = left_src.stats() {
+                        base_pulled = Some(pulled);
+                        base_kept = Some(kept);
+                    }
+                }
+                left_src = Box::new(VecLeft { rows: buffered, at: 0 });
+                indexed = right_rel.probe(name, &values);
+                if indexed.is_some() {
+                    plan.notes.push(format!("Index lookup on {}.{} for {} driving rows", rb, name, values.len()));
+                }
+                break;
+            }
+        }
+        let right_all = match indexed {
+            Some(rows) => rows,
+            None => drain(right_rel)?,
+        };
         plan.push(Stage::Scan {
             table: join.table.name.clone(),
             binding: rb.clone(),
@@ -3590,7 +3628,6 @@ fn execute_inner<'a>(
 
         // The planner proposes; sizes decide. A join with no provable equality
         // key has nothing to hash on and stays on the reference path.
-        let keys = sqljoin::hash_keys(join.on.as_ref(), &left_bindings, &rb);
         let left_hint = left_src.hint().unwrap_or(usize::MAX);
         let strategy = sqljoin::choose(exec, keys.len(), left_hint, right_rows.len());
 

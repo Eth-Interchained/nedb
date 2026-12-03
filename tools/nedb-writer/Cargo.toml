@@ -1,0 +1,16 @@
+[package]
+name = "nedb-writer"
+version = "0.1.0"
+edition = "2021"
+description = "Emit NEDB databases from structured data (CSV) through the NEDB Rust core itself, at engine speed."
+license = "MIT"
+
+[dependencies]
+nedb-engine = "=16.19.0"
+serde_json = "1"
+csv = "1"
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }
+chrono = "0.4"
+
+[workspace]

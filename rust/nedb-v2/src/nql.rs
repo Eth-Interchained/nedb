@@ -1754,17 +1754,14 @@ pub fn execute(db: &Db, nql: &str) -> Result<Vec<Value>> {
 
     // ── Candidate generation ──────────────────────────────────────────────────
 
-    // Fast path: single equality filter on _id with no AS OF.
-    // Skip the O(n) collection scan — go straight to the id index (O(1) file read).
-    // This turns `FROM coll WHERE _id = "x" LIMIT 1` from a full-table-scan into
-    // a single file read, giving orders-of-magnitude speedup for point lookups.
-    let id_eq_fast_path: Option<String> = if q.as_of.is_none() && q.trace.is_none() {
-        q.where_.as_ref().and_then(id_point_lookup)
-    } else { None };
-
-    let candidates: Vec<Node> = if let Some(ref target_id) = id_eq_fast_path {
-        // O(1) direct id-index lookup — skip full collection scan entirely
-        db.get(&q.coll, target_id).into_iter().collect()
+    // An id equality constrains one version chain, even at a historical cutoff.
+    // get_as_of follows tombstones and handles a subsequently recreated id.
+    let target_id = q.where_.as_ref().and_then(id_point_lookup);
+    let candidates: Vec<Node> = if let Some(id) = target_id.filter(|_| q.trace.is_none()) {
+        match q.as_of {
+            Some(seq) => db.get_as_of(&q.coll, &id, seq),
+            None => db.get(&q.coll, &id),
+        }.into_iter().collect()
     } else if let Some(seq_target) = q.as_of {
         // AS OF: return each doc's version at or before target seq.
         //

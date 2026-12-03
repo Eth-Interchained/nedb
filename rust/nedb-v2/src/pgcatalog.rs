@@ -226,6 +226,7 @@ fn row(pairs: Vec<(&str, Value)>) -> Value {
 /// it, because a missing column is a hard error in the middle of someone
 /// else's generated SQL — far worse than a column reporting a fixed value.
 pub fn rows(table: &str, db: Option<&Arc<Db>>) -> Option<Vec<Value>> {
+    if !is_catalog(table) { return None; }
     let colls = collections(db);
 
     Some(match table {

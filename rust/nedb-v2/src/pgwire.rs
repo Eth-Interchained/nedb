@@ -4128,7 +4128,8 @@ fn try_catalog_select(
             || cname.starts_with("pg_")
             || cname.starts_with("information_schema.");
         let known = catalogue
-            || db.collections().iter().any(|c| c == &cname)
+            || db.get(crate::namespace::COLLECTIONS, &cname)
+                .is_some_and(|n| n.data.get("dropped").and_then(Value::as_bool) != Some(true))
             || !db.list_ids_including_deleted(&cname).is_empty();
 
         // TWO CONTEXTS, TWO RIGHT ANSWERS — and they used to be distinguished
@@ -4152,6 +4153,9 @@ fn try_catalog_select(
         // already spelled out.
         if !known && !sel.joins.is_empty() {
             return Ok(None);
+        }
+        if scan.is_plain() && pre.is_none() && sel.joins.iter().any(|j| catalog_name(&j.table.name) == cname) {
+            return Ok(Some(Box::new(crate::relation::LiveJoinInput::new(Arc::clone(db), scan))));
         }
         Ok(Some(crate::sqlselect::from_vec(crate::relation::read_json(db, &scan))))
     };
