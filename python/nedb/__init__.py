@@ -107,4 +107,4 @@ __all__ = [
     "verify_proof", "fold_head",
     "_native", "__has_native__",
 ]
-__version__ = "30.10.901030"
+__version__ = "31.0.0"
