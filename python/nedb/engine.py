@@ -531,7 +531,10 @@ class NEDB:
         Bi-temporal check:
           - Docs without _valid_from / _valid_to are ALWAYS valid (backward compat).
           - _valid_from <= date  (or _valid_from absent → open start)
-          - _valid_to   >= date  (or _valid_to   absent → open end / still valid)
+          - date < _valid_to   (or _valid_to   absent → open end / still valid)
+            — half-open interval, matching Rust (relation.rs matches_valid_as_of):
+            valid_from is inclusive, valid_to is EXCLUSIVE, so adjacent
+            validity windows tile without overlapping at the shared boundary.
 
         ISO 8601 strings compare correctly lexicographically so simple str ops work.
         """
@@ -541,8 +544,8 @@ class NEDB:
             return True          # no valid-time metadata → always valid
         if vf is not None and date < vf:
             return False         # not yet in effect
-        if vt is not None and date > vt:
-            return False         # already expired
+        if vt is not None and date >= vt:
+            return False         # at/past valid_to — excluded (half-open)
         return True
 
     # --- collection identity ------------------------------------------------
