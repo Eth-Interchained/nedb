@@ -18,6 +18,9 @@
 //!   - Self-healing: migrate.rs handles v1→v2 on first startup
 //!   - Tamper-evident: BLAKE2b chain from MANIFEST → collection heads → nodes
 
+mod temporal;
+mod covering;
+mod durability;
 pub mod store;
 pub mod verify;
 pub mod segment;

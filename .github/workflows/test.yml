@@ -91,7 +91,7 @@ jobs:
           set -uo pipefail
           fail=0
           for t in test_nedb test_bitemporal test_causal test_concurrent \
-                   test_crypto test_deploy test_proof test_v050 test_portals \
+                   test_crypto test_deploy test_proof test_v050 test_portals test_historical_index \
                    test_portal_engine \
                    test_wrap_redis test_adapters test_wrap_sqlite_shadow \
                    test_wrap_autoshadow \
@@ -237,7 +237,8 @@ jobs:
           fail=0
           for t in test_native test_celebration_v2 test_wrap_family \
                    test_nql_predicates test_nql_shaping \
-                   test_backcompat test_dag_preserved; do
+                   test_backcompat test_dag_preserved test_temporal_differential \
+                   test_native_hydration_checkpoint test_durable_flush; do
             echo "::group::$t"
             if python3 "tests/$t.py"; then echo "PASS $t"; else echo "::error title=$t::suite failed"; fail=1; fi
             echo "::endgroup::"

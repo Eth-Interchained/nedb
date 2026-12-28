@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dashmap::DashMap;
 use serde_json::Value;
 use parking_lot::RwLock;
@@ -121,6 +121,9 @@ pub struct ScanStatus {
 }
 
 pub struct Db {
+    commit_gate: parking_lot::RwLock<()>,
+    pub(crate) projections: crate::covering::Projections,
+    grave_writes: [parking_lot::Mutex<()>; 32],
     pub objects:        ObjectStore,
     pub id_index:       IdIndex,
     /// Parsed live objects by their immutable content hashes. History and
@@ -234,6 +237,9 @@ impl Db {
             graph:          GraphStore::in_memory(),
             root:           std::path::PathBuf::from(":memory:"),
             _dir_lock:      None,
+            projections: Default::default(),
+            commit_gate: Default::default(),
+            grave_writes: Default::default(),
             seq:            AtomicU64::new(0),
             head:           RwLock::new(String::new()),
             tip_hash:       RwLock::new((0, String::new())),
@@ -314,7 +320,7 @@ impl Db {
     }
 
     fn open_with_hydration(db_root: &Path, dek: Option<Dek>, hydrate: bool) -> Result<Self> {
-        std::fs::create_dir_all(db_root)?;
+        crate::durability::create_database_dir(db_root)?;
 
         // Split-brain guard FIRST — refuse before touching any store state.
         let dir_lock = Self::acquire_dir_lock(db_root)?;
@@ -339,6 +345,9 @@ impl Db {
             graph,
             root: db_root.to_path_buf(),
             _dir_lock: dir_lock,
+            projections: Default::default(),
+            commit_gate: Default::default(),
+            grave_writes: Default::default(),
             seq:  AtomicU64::new(0),
             head: RwLock::new(String::new()),
             tip_hash: RwLock::new((0, String::new())),
@@ -469,6 +478,7 @@ impl Db {
 
     fn run_hydration_pass(&self, cancelled: impl Fn() -> bool + Sync, refresh: bool) -> Result<()> {
         let mut published_now = false;
+        let mut refresh_coverage = false;
         if !self.id_index.is_hydrated() {
             let Some(live) = &self.hydrated_live else { return Ok(()) };
             // Loads now run in parallel (see IdIndex::hydrate), so the
@@ -482,37 +492,54 @@ impl Db {
                 }
                 cancelled()
             };
-            published_now = self.id_index.hydrate(yield_to_reads, |coll, id, hash| {
+            let loaded_missing = AtomicBool::new(false);
+            let hydrated = self.id_index.hydrate(yield_to_reads, |coll, id, hash| {
                 let node = match self.read_hydrated_object(coll, id, hash) {
                     Ok(node) => node,
                     Err(error) => {
                         // Verification is of the canonical object, including
                         // any cached copy that served a read before this pass.
                         live.remove(hash);
+                        loaded_missing.store(true, Ordering::Relaxed);
                         hydration_checkpoint::invalidate(&self.root);
                         return Err(error);
                     }
                 };
-                live.insert(hash.to_owned(), node);
+                if live.insert(hash.to_owned(), node).is_none() {
+                    loaded_missing.store(true, Ordering::Relaxed);
+                }
                 if checked.fetch_add(1, Ordering::Relaxed) % 128 == 0 {
                     std::thread::yield_now();
                 }
                 Ok(())
-            })?;
+            });
+            let coverage_changed = loaded_missing.load(Ordering::Relaxed);
+            if coverage_changed {
+                // Remember changes if cancellation or an invalid canonical
+                // object prevented this pass from completing.
+                *service.checkpoint_version.lock() = None;
+            }
+            published_now = hydrated?;
             if !published_now {
                 return Ok(());
             }
-            live.retain(|hash, node| self.id_index.get(&node.coll, &node.id).as_ref() == Some(hash));
-            eprintln!("nedb: live ID hydration ready ({} cached objects)", live.len());
-            if let Some(service) = &self.hydration_service {
+            let mut removed_stale = false;
+            live.retain(|hash, node| {
+                let keep = self.id_index.get(&node.coll, &node.id).as_ref() == Some(hash);
+                removed_stale |= !keep;
+                keep
+            });
+            refresh_coverage = removed_stale || coverage_changed;
+            if removed_stale {
                 *service.checkpoint_version.lock() = None;
             }
+            eprintln!("nedb: live ID hydration ready ({} cached objects)", live.len());
         }
         if !cancelled() {
             let Some(service) = &self.hydration_service else { return Ok(()) };
             let requested = service.requested.swap(false, Ordering::AcqRel);
-            let forced = requested || published_now;
-            if forced || refresh {
+            let forced = requested || refresh_coverage;
+            if forced || published_now || refresh {
                 let written = self.try_refresh_hydration_checkpoint(forced);
                 if forced && !matches!(written, Ok(true)) {
                     service.requested.store(true, Ordering::Release);
@@ -761,6 +788,7 @@ impl Db {
         valid_from: Option<String>,
         valid_to:   Option<String>,
     ) -> Result<Node> {
+        let _publication = self.commit_gate.read();
         let seq  = self.seq.fetch_add(1, Ordering::SeqCst);
         let prev = self.id_index.get(coll, id);
 
@@ -1232,6 +1260,7 @@ impl Db {
             self.ensure_collection(coll)?;
         }
 
+        let _publication = self.commit_gate.read();
         let n = ops.len() as u64;
 
         // Pre-allocate N consecutive seq numbers — preserves ordering under concurrency
@@ -1451,24 +1480,25 @@ impl Db {
     /// — anything about to take a destructive or externally-visible action on
     /// the strength of a persisted record — should use this, not [`flush_all`].
     ///
-    /// Every stage is attempted even if an earlier one fails (a MANIFEST flush
-    /// is still worth doing when one index leaf failed), and the first error is
-    /// returned. Failed id-index entries stay in the WAL for retry.
+    /// A successful return covers all preceding writes. Object bytes and
+    /// graph markers precede graveyard and live pointers. The MANIFEST is last.
+    /// Failed prerequisites remain retryable and cannot advance the MANIFEST.
     pub fn try_flush_all(&self) -> Result<()> {
-        let index_result = self.id_index.try_flush_write_buf()
-            // The graveyard is as durable as the live index: a tombstone
-            // pointer lost to a crash would take a document's history back out
-            // of reach, which is the bug this index exists to prevent.
-            .and(self.del_index.try_flush_write_buf());
-        // v3: fsync the active segment (no-op for loose/in-memory stores).
-        // One durability point per batch instead of one fsync per object.
-        let sync_result = self.objects.sync();
-        let manifest_result = self.try_flush_manifest();
-
-        index_result.map_err(|e| anyhow::anyhow!("id-index WAL flush failed: {}", e))?;
-        sync_result.map_err(|e| anyhow::anyhow!("object segment sync failed: {}", e))?;
-        manifest_result.map_err(|e| anyhow::anyhow!("MANIFEST flush failed: {}", e))?;
-        Ok(())
+        if self.root == Path::new(":memory:") { return Ok(()); }
+        let _barrier = self.commit_gate.write();
+        crate::durability::run(|| -> Result<()> {
+            #[cfg(not(target_arch = "wasm32"))]
+            let (objects, graph) = rayon::join(|| self.objects.sync(), || self.graph.sync());
+            #[cfg(target_arch = "wasm32")]
+            let (objects, graph) = (self.objects.sync(), self.graph.sync());
+            objects.context("object sync failed")?;
+            graph.context("graph sync failed")?;
+            self.del_index.try_flush_write_buf().context("graveyard WAL flush failed")?;
+            self.id_index.try_flush_write_buf().context("id-index WAL flush failed")?;
+            self.write_manifest().context("MANIFEST flush failed")?;
+            self.manifest_dirty.store(false, Ordering::Release);
+            Ok(())
+        })
     }
 
     /// Flush both the id-index WAL and MANIFEST. Used on graceful shutdown.
@@ -1571,11 +1601,9 @@ impl Db {
 
     /// Flush MANIFEST to disk if dirty. No-op for in-memory databases.
     pub fn flush_manifest_if_dirty(&self) {
-        if self.root == std::path::PathBuf::from(":memory:") { return; }
-        if self.manifest_dirty.compare_exchange(
-            true, false, Ordering::AcqRel, Ordering::Relaxed
-        ).is_ok() {
-            self.flush_manifest();
+        if self.manifest_dirty.load(Ordering::Acquire) || self.id_index.has_pending_writes()
+            || self.del_index.has_pending_writes() {
+            self.flush_all();
         }
     }
 
@@ -1587,6 +1615,10 @@ impl Db {
     /// disk, the first symptom that persistence is failing. Callers deserve
     /// to know.
     pub fn try_flush_manifest(&self) -> std::io::Result<()> {
+        self.try_flush_all().map_err(std::io::Error::other)
+    }
+
+    fn write_manifest(&self) -> std::io::Result<()> {
         if self.root == std::path::PathBuf::from(":memory:") { return Ok(()); }
         // One flusher at a time — the tmp path below is a single fixed
         // file, and concurrent flushers rename it out from under each
@@ -1612,25 +1644,13 @@ impl Db {
         // (invalid head -> cold scan) catches that, but a full rescan is
         // exactly the cost MANIFEST exists to avoid. One fsync per flush,
         // and flushes are already off the hot write path (ticker-driven).
-        let wrote = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(json.as_bytes())?;
-            f.sync_all()
-        })();
+        let wrote = crate::durability::write_and_sync(&tmp, json.as_bytes());
         if let Err(e) = wrote {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
         fs::rename(&tmp, &path)?;
-        // Make the rename itself durable (directory entry). Unix-only;
-        // on Windows directory handles don't support this and the
-        // rename is already journaled by NTFS.
-        #[cfg(unix)]
-        if let Ok(dir) = fs::File::open(&self.root) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        crate::durability::sync_directory(&self.root)
     }
 
     /// Atomically persist current seq+head to MANIFEST. No-op for in-memory databases.
@@ -1711,24 +1731,7 @@ impl Db {
                     Some(db) => db,
                     None => break,
                 };
-                // Flush id-index WAL to disk (parallel Rayon writes)
-                db.id_index.flush_write_buf();
-                db.del_index.flush_write_buf();
-                // Segment bytes must be durable BEFORE a MANIFEST that
-                // references them: otherwise power loss can leave MANIFEST
-                // pointing at a tip whose object bytes were still in the page
-                // cache — the torn tail is truncated on reopen and the warm
-                // boot resolves a tip that no longer exists, with the seq
-                // counter ahead of durable data. Order: sync segments, then
-                // MANIFEST. Gated on the dirty flag so an idle database pays
-                // no per-tick fsync. (flush_all already used this order; the
-                // ticker now matches it.)
-                if db.manifest_dirty.load(Ordering::Acquire) {
-                    if let Err(e) = db.objects.sync() {
-                        eprintln!("nedb: segment sync failed: {}", e);
-                    }
-                    db.flush_manifest_if_dirty();
-                }
+                db.flush_manifest_if_dirty();
             }
         });
     }
@@ -1741,17 +1744,31 @@ impl Db {
     /// Delete a document — writes a tombstone node and removes the id from the index.
     /// The object history is preserved in the DAG; only the live id pointer is cleared.
     pub fn delete(&self, coll: &str, id: &str) -> Result<bool> {
+        let _publication = self.commit_gate.read();
         crate::namespace::validate_writable(coll)?;
+        // Each tombstone extends the previously published graveyard head.
+        // Concurrent deletes for a key must agree on that publication order.
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (coll, id).hash(&mut hasher);
+        let _guard = self.grave_writes[hasher.finish() as usize % self.grave_writes.len()].lock();
         let prev = match self.id_index.get(coll, id) {
             None => return Ok(false),   // already gone
             Some(h) => h,
         };
+        let mut data = serde_json::json!({"_deleted": id, "_prev": prev});
+        if let Some(prior) = self.del_index.published_pointer(coll, id)? {
+            let tomb = self.objects.read(&prior)?;
+            anyhow::ensure!(tomb.coll == coll && tomb.data["_deleted"].as_str() == Some(id),
+                            "graveyard pointer does not identify this document");
+            data["_previous_tombstone"] = Value::String(prior);
+        }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let mut tombstone = Node {
             id:         format!("_del_{}", id),
             coll:       coll.to_string(),
             seq,
-            data:       serde_json::json!({"_deleted": id, "_prev": prev}),
+            data,
             prev:       Some(prev.clone()),
             caused_by:  vec![],
             ts:         now(),
@@ -1845,15 +1862,22 @@ impl Db {
             // cannot reach a sequence from before the delete — but the
             // graveyard still can.
         }
-        let tomb_hash = self.del_index.get(coll, id)?;
-        let tomb = self.objects.read(&tomb_hash).ok()?;
-        // As of the tombstone's own sequence the document is deleted. Returning
-        // the tombstone node itself would surface `{_deleted, _prev}` as if it
-        // were the document.
-        if tomb.seq <= target_seq {
-            return None;
+        let mut hash = self.del_index.get(coll, id)?;
+        let mut newer = None;
+        loop {
+            let tomb = self.objects.read(&hash).ok()?;
+            if tomb.seq <= target_seq || newer.is_some_and(|seq| tomb.seq >= seq)
+                || tomb.coll != coll || tomb.data.get("_deleted")?.as_str()? != id {
+                return None;
+            }
+            if let Some(node) = self.walk_back_to(tomb.prev.as_deref()?, target_seq) {
+                return Some(node);
+            }
+            // Older stores have no prior-publication link. Searching all
+            // immutable objects here would also find never-published writes.
+            hash = tomb.data.get("_previous_tombstone")?.as_str()?.to_owned();
+            newer = Some(tomb.seq);
         }
-        self.walk_back_to(tomb.prev.as_deref()?, target_seq)
     }
 
     /// Walk `prev` links back from `hash` to the newest version at or before
@@ -1867,6 +1891,20 @@ impl Db {
             let prev_hash = current.prev.as_deref()?;
             current = self.objects.read(prev_hash).ok()?;
         }
+    }
+
+    pub(crate) fn historical_candidates(
+        &self, coll: &str, field: &str, seq: u64, lookup: crate::temporal::Lookup,
+    ) -> Option<Vec<Node>> {
+        // Shared-open mode cannot observe writes by the other process.
+        if (self._dir_lock.is_none() && self.root != std::path::Path::new(":memory:"))
+            || !self.has_sorted_index(coll, field)
+        {
+            return None;
+        }
+        let ids = self.objects.temporal.lookup(coll, field, seq, lookup,
+            |visit| self.objects.visit_versions(visit))?;
+        Some(ids.into_iter().filter_map(|id| self.get_as_of(coll, &id, seq)).collect())
     }
 
     /// Every id in a collection that AS OF must consider: the live ones, plus
@@ -2037,6 +2075,11 @@ impl Db {
     /// stage (S4) composes with.
     pub fn verify_object_batch(&self, items: &[crate::verify::VerifyItem]) -> Vec<bool> {
         self.verify_backend.verify_batch(items)
+    }
+
+    pub(crate) fn can_cover(&self) -> bool {
+        (self._dir_lock.is_some() || self.root == Path::new(":memory:"))
+            && !self.objects.cover_disabled.load(Ordering::Acquire)
     }
 
     pub fn verify(&self) -> (usize, Vec<String>) {
@@ -2618,6 +2661,67 @@ mod tests {
         }
         let error = Db::open_with_hydration(dir.path(), None, true).err().unwrap();
         assert!(error.to_string().contains("empty live id pointer"));
+    }
+
+    #[test]
+    fn warm_hydration_reuses_a_complete_checkpoint() {
+        let dir = tempdir().unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
+        db.flush_all();
+        db.refresh_hydration_checkpoint().unwrap();
+        drop(db);
+
+        // A checkpoint write removes this abandoned temporary file before
+        // replacing the frame. Its presence detects an unnecessary rewrite.
+        let abandoned = dir.path().join("checkpoints/native-live-v1.tmp");
+        std::fs::write(&abandoned, b"abandoned").unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        assert!(!db.id_index.is_hydrated());
+        db.run_hydration_pass(|| false, true).unwrap();
+        assert!(db.id_index.is_hydrated());
+        assert_eq!(db.get("docs", "a").unwrap().hash, node.hash);
+        assert!(abandoned.is_file());
+    }
+
+    #[test]
+    fn warm_hydration_refreshes_an_incomplete_checkpoint_at_the_same_tip() {
+        let dir = tempdir().unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
+        db.flush_all();
+        db.refresh_hydration_checkpoint().unwrap();
+        drop(db);
+
+        let mut checkpoint = hydration_checkpoint::load(dir.path(), None).unwrap().unwrap();
+        checkpoint.nodes.retain(|entry| entry.hash != node.hash);
+        hydration_checkpoint::write(dir.path(), None, &checkpoint).unwrap();
+
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        db.run_hydration_pass(|| false, true).unwrap();
+        let refreshed = hydration_checkpoint::load(dir.path(), None).unwrap().unwrap();
+        assert_eq!(refreshed.seq, checkpoint.seq);
+        assert_eq!(refreshed.head, checkpoint.head);
+        assert!(refreshed.nodes.iter().any(|entry| entry.hash == node.hash));
+    }
+
+    #[test]
+    fn warm_hydration_still_verifies_the_canonical_object() {
+        let dir = tempdir().unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
+        db.flush_all();
+        db.refresh_hydration_checkpoint().unwrap();
+        drop(db);
+
+        let object_path = dir.path().join("objects").join(&node.hash[..2]).join(&node.hash[2..]);
+        std::fs::write(object_path, b"modified").unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        assert!(db.run_hydration_pass(|| false, true).is_err());
+        assert!(!db.id_index.is_hydrated());
+        assert!(db.get("docs", "a").is_none());
+        assert!(db.verify().1.contains(&node.hash));
+        assert!(hydration_checkpoint::load(dir.path(), None).unwrap().is_none());
     }
 
     #[test]

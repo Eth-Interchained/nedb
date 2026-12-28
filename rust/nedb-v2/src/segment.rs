@@ -660,12 +660,12 @@ impl SegmentStore {
 
         // Roll over if this record would push the active segment past the cap.
         if active.offset > 0 && active.offset + record_size > self.max_segment_bytes {
-            let _ = active.file.flush();
-            let _ = durable_sync(&active.file, self.fast_fsync);
+            active.file.flush()?;
+            durable_sync(&active.file, self.fast_fsync).context("fsync segment before rollover")?;
             // Seal: write the .idx for the segment we're leaving behind.
             let sealed_id = active.id;
             let entries = self.entries_for_segment(sealed_id);
-            let _ = Self::write_idx(&self.dir, sealed_id, &entries);
+            Self::write_idx(&self.dir, sealed_id, &entries)?;
             let next_id = sealed_id + 1;
             let path = Self::seg_path(&self.dir, next_id);
             let file = OpenOptions::new()
@@ -734,11 +734,20 @@ impl SegmentStore {
         out
     }
 
+    pub(crate) fn try_all_hashes(&self) -> Result<Vec<String>> {
+        let mut hashes: Vec<_> = self.index.iter().map(|e| e.key().clone()).collect();
+        if let Some(portals) = &self.portals {
+            for portal in portals { hashes.extend(portal.digests()?.into_iter().map(hex::encode)); }
+        }
+        Ok(hashes)
+    }
+
     /// Flush + fsync the active segment. One durability point per batch.
     pub fn sync(&self) -> Result<()> {
         let mut active = self.active.lock().unwrap();
-        let _ = active.file.flush();
+        active.file.flush()?;
         durable_sync(&active.file, self.fast_fsync).context("fsync active segment")?;
+        crate::durability::sync_directory(&self.dir)?;
         Ok(())
     }
 

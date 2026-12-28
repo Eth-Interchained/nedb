@@ -224,6 +224,26 @@ check("NOW + VALID 2025-02-01: sees corrected prediction",
     any("4.8%" in r.get("prediction","") for r in current), current)
 
 # ─────────────────────────────────────────────────────────────────────────────
+section("Half-open valid-time — valid_to is EXCLUSIVE (matches Rust)")
+
+# Mirrors rust/nedb-v2 relation.rs valid_to_is_exclusive_so_windows_tile:
+# Valid(t) = (valid_from <= t) AND (t < valid_to), so two adjacent windows
+# tile without overlapping — exactly one answer at the shared boundary.
+db9 = NEDB()
+db9.put("policy", "w1", {"v": 1},
+        valid_from="2026-01-01", valid_to="2026-02-01")
+db9.put("policy", "w2", {"v": 2},
+        valid_from="2026-02-01")
+
+def _ids_at(d):
+    return {r["_id"] for r in db9.query(f'FROM policy VALID AS OF "{d}"')}
+
+check("t == valid_from is included",        _ids_at("2026-01-01") == {"w1"}, _ids_at("2026-01-01"))
+check("mid-window sees first window only",   _ids_at("2026-01-15") == {"w1"}, _ids_at("2026-01-15"))
+check("t == valid_to is excluded (half-open): boundary belongs to next window",
+      _ids_at("2026-02-01") == {"w2"}, _ids_at("2026-02-01"))
+
+# ─────────────────────────────────────────────────────────────────────────────
 total = PASS + FAIL
 print(f"\n  {'═'*52}")
 print(f"  Bi-temporal  |  {PASS}/{total} passed{'  ✅' if not FAIL else f'  ❌  {FAIL} FAILED'}")

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 pub struct GraphStore {
+    dirty: crate::durability::PendingFiles,
     root: PathBuf,
     /// In-memory edges: (from, edge_type) → Set<to>. None = disk-backed.
     mem:  Option<Arc<dashmap::DashMap<(String, String), std::collections::HashSet<String>>>>,
@@ -30,13 +31,14 @@ impl GraphStore {
     pub fn new(db_root: &Path) -> Result<Self> {
         let root = db_root.join("graph");
         fs::create_dir_all(&root)?;
-        Ok(Self { root, mem: None })
+        Ok(Self { root, mem: None, dirty: Default::default() })
     }
 
     /// Create a pure in-memory graph store — no disk I/O.
     pub fn in_memory() -> Self {
         Self {
             root: PathBuf::from(":memory:"),
+            dirty: Default::default(),
             mem:  Some(Arc::new(dashmap::DashMap::new())),
         }
     }
@@ -58,7 +60,12 @@ impl GraphStore {
         if !path.exists() {
             fs::write(&path, b"")?;
         }
+        self.dirty.record(path, &self.root)?;
         Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> std::io::Result<()> {
+        self.dirty.sync(&self.root)
     }
 
     /// Get all outgoing edges of a given type from a node.

@@ -178,7 +178,10 @@ fn cmd_scan(rest: &[String]) -> i32 {
 
 fn cmd_flush(rest: &[String]) -> i32 {
     let db = open(need_path(rest));
-    db.flush_all();
+    if let Err(e) = db.try_flush_all() {
+        eprintln!("flush failed: {e:#}");
+        return 1;
+    }
     println!("flushed: WAL + MANIFEST durable");
     0
 }

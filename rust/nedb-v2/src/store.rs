@@ -109,6 +109,9 @@ pub(crate) fn decrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
 
 /// Content-addressed, encrypted, tamper-evident object store.
 pub struct ObjectStore {
+    dirty_files: crate::durability::PendingFiles,
+    pub(crate) cover_disabled: std::sync::atomic::AtomicBool,
+    pub(crate) temporal: crate::temporal::TemporalIndexes,
     root: PathBuf,
     dek:  Option<Dek>,
     /// In-memory store: hash → raw bytes. None = disk-backed (normal mode).
@@ -130,13 +133,16 @@ impl ObjectStore {
         } else {
             None
         };
-        Ok(Self { root, dek, mem: None, seg })
+        Ok(Self { dirty_files: Default::default(), root, dek, mem: None, seg, temporal: Default::default(), cover_disabled: Default::default() })
     }
 
     /// Create a pure in-memory object store — no disk, no files.
     pub fn in_memory() -> Self {
         Self {
             root: PathBuf::from(":memory:"),
+            dirty_files: Default::default(),
+            temporal: Default::default(),
+            cover_disabled: Default::default(),
             dek:  None,
             mem:  Some(Arc::new(dashmap::DashMap::new())),
             seg:  None,
@@ -176,8 +182,10 @@ impl ObjectStore {
                 fs::write(&tmp, &content)?;
                 fs::rename(&tmp, &path)?;
             }
+            self.dirty_files.record(path, &self.root)?;
         }
         node.hash = hash.clone();
+        self.temporal.record(node);
         Ok(hash)
     }
 
@@ -192,14 +200,14 @@ impl ObjectStore {
             let content = mem.get(hash)
                 .map(|v| v.clone())
                 .ok_or_else(|| anyhow::anyhow!("object not found in memory: {}", hash))?;
-            return self.decode(content, hash);
+            return self.decode(&content, hash);
         }
 
         // v3 segment mode: try segments first (self-verifying), then fall back
         // to the loose-object path so existing v2 data stays readable.
         if let Some(ref seg) = self.seg {
             if let Some(content) = seg.get(hash)? {
-                return self.decode(content, hash);
+                return self.decode(&content, hash);
             }
             // miss → fall through to loose objects (dual-read migration)
         }
@@ -212,23 +220,62 @@ impl ObjectStore {
         if actual != hash {
             bail!("object {} tampered: expected {} got {}", hash, hash, actual);
         }
-        self.decode(c, hash)
+        self.decode(&c, hash)
     }
 
     /// Decrypt (if a DEK is set) and deserialize raw content bytes into a Node.
     /// Hash verification is the caller's responsibility (done before this for the
     /// loose path; inside SegmentStore::get for the segment path; trusted for mem).
-    fn decode(&self, content: Vec<u8>, hash: &str) -> Result<Node> {
+    fn decode(&self, content: &[u8], hash: &str) -> Result<Node> {
+        let decrypted;
         let raw = match &self.dek {
-            Some(dek) => decrypt(&content, dek)?,
-            None      => content,
+            Some(dek) => {
+                decrypted = decrypt(content, dek)?;
+                decrypted.as_slice()
+            }
+            None => content,
         };
-        let mut node: Node = serde_json::from_slice(&raw)
+        let mut node: Node = serde_json::from_slice(raw)
             .context("deserialize node")?;
         if node.hash.is_empty() {
             node.hash = hash.to_string();
         }
         Ok(node)
+    }
+
+    /// Strict enumeration for a derived index. Any unreadable directory,
+    /// portal, or object disqualifies the index. Loose/packed duplicates
+    /// are harmless because recording a posting is idempotent.
+    pub(crate) fn visit_versions(&self, visit: &mut dyn FnMut(&Node) -> bool) -> Result<()> {
+        let read = |hash: &str, visit: &mut dyn FnMut(&Node) -> bool| -> Result<()> {
+            anyhow::ensure!(visit(&self.read(hash)?), "temporal index capacity exceeded");
+            Ok(())
+        };
+        if let Some(mem) = &self.mem {
+            for entry in mem.iter() {
+                // The bytes are immutable. Decode the held entry directly to
+                // avoid a second lookup while this shard guard is held.
+                let node = self.decode(entry.value().as_slice(), entry.key())?;
+                anyhow::ensure!(visit(&node), "temporal index capacity exceeded");
+            }
+            return Ok(());
+        }
+        if let Some(seg) = &self.seg {
+            for hash in seg.try_all_hashes()? { read(&hash, visit)?; }
+        }
+        for dir in fs::read_dir(&self.root)? {
+            let dir = dir?;
+            let prefix = dir.file_name();
+            let prefix = prefix.to_string_lossy();
+            if prefix.len() != 2 || !dir.file_type()?.is_dir() { continue; }
+            for file in fs::read_dir(dir.path())? {
+                let name = file?.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".tmp") { continue; }
+                read(&format!("{prefix}{name}"), visit)?;
+            }
+        }
+        Ok(())
     }
 
     /// List all object hashes (for startup index rebuild / verify).
@@ -282,11 +329,13 @@ impl ObjectStore {
             }))
     }
 
-    /// Flush durable state for the active segment (v3): one fsync per batch,
-    /// wired into Db::flush_all(). No-op for loose-object and in-memory modes.
+    /// Synchronize every newly written loose object or the active packed segment.
     pub fn sync(&self) -> Result<()> {
         if let Some(ref seg) = self.seg {
             seg.sync()?;
+            crate::durability::sync_directory(&self.root)?;
+        } else if self.mem.is_none() {
+            self.dirty_files.sync(&self.root)?;
         }
         Ok(())
     }
@@ -296,7 +345,10 @@ impl ObjectStore {
     /// and in-memory modes.
     pub fn compact(&self, live: &std::collections::HashSet<String>) -> Result<crate::segment::CompactStats> {
         match self.seg {
-            Some(ref seg) => seg.compact(live),
+            Some(ref seg) => {
+                self.cover_disabled.store(true, std::sync::atomic::Ordering::Release);
+                seg.compact(live)
+            }
             None => Ok(crate::segment::CompactStats::default()),
         }
     }
@@ -316,6 +368,7 @@ impl ObjectStore {
             .filter(|(ok, _)| !*ok)
             .map(|(_, h)| h)
             .collect();
+        if !bad.is_empty() { self.cover_disabled.store(true, std::sync::atomic::Ordering::Release); }
         (ok, bad)
     }
 }

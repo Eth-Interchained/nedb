@@ -164,10 +164,9 @@ pub fn hkey(v: &Value) -> Option<HKey> {
         // Mirrors the engine's textual rendering of a boolean, because
         // `true = 't'` is TRUE here and the two must share a bucket.
         Value::Bool(b) => Some(HKey::Text(if *b { "t" } else { "f" }.to_string())),
-        // Arrays and objects compare as their JSON text, so they bucket by it —
-        // which also puts a string holding that same text in the same bucket,
-        // exactly as the comparison requires.
-        other => Some(HKey::Text(other.to_string())),
+        // Use the same textual representation as SQL equality. Arrays use
+        // PostgreSQL-style braces while objects use JSON.
+        other => Some(HKey::Text(crate::sqlselect::as_text(other))),
     }
 }
 
@@ -567,8 +566,15 @@ mod tests {
     }
 
     #[test]
-    fn composite_and_its_json_text_share_a_bucket() {
-        assert_eq!(hkey(&json!([1, 2])), hkey(&json!("[1,2]")));
+    fn composite_and_its_sql_text_share_a_bucket() {
+        let array = json!([1, 2]);
+        let text = json!("{1,2}");
+        assert!(equals(&array, &text));
+        assert_eq!(hkey(&array), hkey(&text));
+        let object = json!({"a": 1});
+        let text = json!("{\"a\":1}");
+        assert!(equals(&object, &text));
+        assert_eq!(hkey(&object), hkey(&text));
     }
 
     // ── planning ─────────────────────────────────────────────────────────────

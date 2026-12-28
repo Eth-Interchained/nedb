@@ -275,7 +275,7 @@ impl NedbCore {
 
     /// Flush WAL and MANIFEST — v2 equivalent of v1 flush().
     #[napi]
-    pub fn flush(&self) { self.inner.flush_all(); }
+    pub fn flush(&self) -> Result<()> { self.inner.try_flush_all().map_err(jerr) }
 
     /// The tip — the most recent write (latest node) as a JSON string, or null if
     /// the database is empty. The cheap "give me the latest write" primitive.

@@ -64,7 +64,8 @@ def cell(r: Dict[str, Any], phase: str) -> str:
         return "—"
     s = rate(p["ops_per_s"])
     if "p99_us" in p:
-        s += f"<br><sub>p50 {lat(p['p50_us'])} · p99 {lat(p['p99_us'])}</sub>"
+        p95 = f" · p95 {lat(p['p95_us'])}" if "p95_us" in p else ""
+        s += f"<br><sub>p50 {lat(p['p50_us'])}{p95} · p99 {lat(p['p99_us'])}</sub>"
     return s
 
 
@@ -123,9 +124,11 @@ def render(out: Dict[str, Any]) -> str:
       "transaction, a history list inside `MULTI/EXEC` — and pays for it in the write path and in the query.")
     w("- **Same oracle.** Every answer is checked against the value computed from the seed in plain Python. "
       "A wrong answer fails the run. No engine is scored on a result it got wrong.")
-    w("- **Matched durability, not shipped defaults.** `durable` = every commit on disk before the ack; "
-      "`relaxed` = each engine's bounded (~1 s) loss-window mode. A leg that cannot honour a profile is "
-      "**N/A**, never quietly run in a weaker mode.")
+    w("- **Explicit durability configuration.** The profiles select each adapter’s stronger or relaxed "
+      "configuration. The benchmark checks answers after successful operations. Establishing equivalent "
+      f"power-loss guarantees requires separate evidence. The tested native build reports its flush "
+      f"coverage as `{m.get('nedb_flush_contract') or 'unspecified by this build'}`. Unsupported profiles "
+      "are marked **N/A**.")
     w("- **Same client and machine.** One Python client process, one runner, engines run one after another. "
       "No foreign-key constraints on any engine, so none pays an integrity cost the others skip.\n")
 

@@ -1681,6 +1681,74 @@ fn choose_index_plan(db: &Db, coll: &str, pred: &Pred) -> Option<IndexPlan> {
     best.map(|(_, p)| p)
 }
 
+// Current-state cardinalities can be unrelated to the historical distribution.
+// Prefer an indexed equality before considering a bounded walk. A single
+// conjunct suffices: the entire predicate still runs on every candidate.
+fn historical_filter(db: &Db, coll: &str, seq: u64, pred: &Pred) -> Option<Vec<Node>> {
+    use crate::temporal::Lookup;
+    use std::ops::Bound;
+
+    let mut plans = Vec::new();
+    collect_index_constraints(pred, &mut plans);
+    for plan in &plans {
+        if let IndexPlan::Values { field, values } = plan {
+            if let Some(rows) = db.historical_candidates(coll, field, seq, Lookup::Values(values)) {
+                return Some(rows);
+            }
+        }
+    }
+
+    // Intersect same-field bounds before opening a bucket range. A date
+    // window commonly consists of two separate SQL AND terms.
+    let mut ranges: Vec<(&str, Bound<OrderedValue>, Bound<OrderedValue>)> = Vec::new();
+    let bound = |value: Option<&Value>, inclusive| match value {
+        None => Bound::Unbounded,
+        Some(v) if inclusive => Bound::Included(OrderedValue::from(v)),
+        Some(v) => Bound::Excluded(OrderedValue::from(v)),
+    };
+    for plan in &plans {
+        if let IndexPlan::Range { field, low, high, low_incl, high_incl } = plan {
+            let lower = bound(low.as_ref(), *low_incl);
+            let upper = bound(high.as_ref(), *high_incl);
+            if let Some((_, lo, hi)) = ranges.iter_mut().find(|(f, _, _)| *f == field) {
+                tighten_historical_bound(lo, lower, true);
+                tighten_historical_bound(hi, upper, false);
+            } else {
+                ranges.push((field, lower, upper));
+            }
+        }
+    }
+
+    ranges.sort_by_key(|(_, lower, upper)| {
+        matches!(lower, Bound::Unbounded) || matches!(upper, Bound::Unbounded)
+    });
+    ranges.into_iter().find_map(|(field, lower, upper)| {
+        db.historical_candidates(coll, field, seq, Lookup::Range(lower, upper))
+    })
+}
+
+fn tighten_historical_bound(
+    old: &mut std::ops::Bound<OrderedValue>, new: std::ops::Bound<OrderedValue>, lower: bool,
+) {
+    use std::ops::Bound::*;
+    let (new_value, new_exclusive) = match &new {
+        Unbounded => return,
+        Included(value) => (value, false),
+        Excluded(value) => (value, true),
+    };
+    let (old_value, old_exclusive) = match &*old {
+        Unbounded => { *old = new; return; }
+        Included(value) => (value, false),
+        Excluded(value) => (value, true),
+    };
+    let order = new_value.cmp(old_value);
+    if (lower && order.is_gt()) || (!lower && order.is_lt())
+        || (order.is_eq() && new_exclusive && !old_exclusive)
+    {
+        *old = new;
+    }
+}
+
 fn id_point_lookup(pred: &Pred) -> Option<String> {
     match pred {
         Pred::Cmp { field, op, value } if field == "_id" && op == "=" => {
@@ -1763,18 +1831,12 @@ pub fn execute(db: &Db, nql: &str) -> Result<Vec<Value>> {
             None => db.get(&q.coll, &id),
         }.into_iter().collect()
     } else if let Some(seq_target) = q.as_of {
-        // AS OF: return each doc's version at or before target seq.
-        //
-        // Over the live ids PLUS the deleted ones. Walking only `id_index`
-        // meant a DELETED document was invisible at every sequence, including
-        // sequences before the delete where it demonstrably existed — so
-        // `AS OF` contradicted the promise that a delete is a tombstone rather
-        // than an erasure. `get_as_of` reaches the chain through the graveyard
-        // pointer, and returns nothing for a sequence at or after the
-        // tombstone, where the document really is gone.
-        db.list_ids_including_deleted(&q.coll).into_iter()
-            .filter_map(|id| db.get_as_of(&q.coll, &id, seq_target))
-            .collect()
+        // Historical postings narrow the ID set. A bare historical scan must
+        // consider live and deleted IDs, and both paths resolve the visible
+        // versions through the same chains.
+        q.where_.as_ref().and_then(|p| historical_filter(db, &q.coll, seq_target, p))
+            .unwrap_or_else(|| db.list_ids_including_deleted(&q.coll).into_iter()
+                .filter_map(|id| db.get_as_of(&q.coll, &id, seq_target)).collect())
     } else if let Some(plan) = q.where_.as_ref()
         // An indexed range or point-set scan, when a sorted index covers a
         // field the predicate constrains.
@@ -1782,9 +1844,7 @@ pub fn execute(db: &Db, nql: &str) -> Result<Vec<Value>> {
         // Deliberately NOT attempted for AS OF: the sorted index holds current
         // versions only (a superseded hash is dropped on overwrite), so an
         // index scan would answer a historical query with present-day rows.
-        // AS OF is handled by the branch above, which walks the id index and
-        // resolves each document at the target seq.
-        .filter(|_| q.as_of.is_none())
+        // The preceding AS OF branch uses its own historical postings.
         .and_then(|p| choose_index_plan(db, &q.coll, p))
     {
         // The full predicate re-runs on these candidates below, so the plan
