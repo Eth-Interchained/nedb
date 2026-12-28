@@ -90,8 +90,8 @@ def execute(db, statement: str):
     """Run a neSQL statement against a Python ``NEDB``, routing on the head.
 
     The SQL half goes through :mod:`nedb.sql`, which is a TRANSLATOR and has a
-    smaller surface than the Rust evaluator — no joins, no subqueries, no
-    multiple aggregates. That difference is real and is not hidden: a statement
+    smaller surface than the Rust evaluator. It supports a grouped
+    historical primary-key join and a single reduction. That difference is real and is not hidden: a statement
     the translator cannot express raises rather than returning a partial
     answer, so a caller never receives rows from a different query than the one
     they wrote.

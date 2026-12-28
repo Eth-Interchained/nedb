@@ -1092,3 +1092,55 @@ fn a_refusal_names_the_construct_it_actually_choked_on() {
     };
     assert!(err.is_empty(), "joins work now, so nothing should mention them: {err}");
 }
+
+#[test]
+fn hashed_groups_preserve_first_seen_coercions_and_nulls() {
+    let resolve = |_: &str| {
+        let rows = [
+            json!("1"), json!("1.0"), json!(1), json!(null), json!(null),
+            json!([1, 2]), json!("{1,2}"), json!("[1,2]"), json!(true), json!("t"),
+        ].into_iter().enumerate().map(|(i, key)| json!({"k": key, "i": i})).collect();
+        Ok(Some(nedb_engine::sqlselect::from_vec(rows)))
+    };
+    let (_, rows) = nedb_engine::sqlselect::run(
+        "SELECT k, array_agg(i ORDER BY i) AS ids FROM t GROUP BY k",
+        &resolve,
+    ).unwrap();
+    assert_eq!(rows, vec![
+        json!({"k": "1", "ids": [0, 2]}),
+        json!({"k": "1.0", "ids": [1]}),
+        json!({"k": null, "ids": [3, 4]}),
+        json!({"k": [1, 2], "ids": [5, 6]}),
+        json!({"k": "[1,2]", "ids": [7]}),
+        json!({"k": true, "ids": [8, 9]}),
+    ]);
+}
+
+#[test]
+fn aggregate_distinct_keeps_order_and_null_semantics() {
+    let resolve = |_: &str| {
+        let rows = [json!(1), json!(null), json!(2), json!(null), json!(1), json!("3")]
+            .into_iter().enumerate().map(|(i, v)| json!({"v": v, "i": i})).collect();
+        Ok(Some(nedb_engine::sqlselect::from_vec(rows)))
+    };
+    let (_, rows) = nedb_engine::sqlselect::run(
+        "SELECT array_agg(DISTINCT v ORDER BY i DESC) AS entries,          count(DISTINCT v) AS n, sum(DISTINCT v) AS total, avg(v) AS mean FROM t",
+        &resolve,
+    ).unwrap();
+    assert_eq!(rows, vec![json!({"entries": ["3", 1, null, 2], "n": 3, "total": 6, "mean": 1.75})]);
+}
+
+#[test]
+fn joined_rows_keep_distinct_payloads_after_fanout_and_null_extension() {
+    let (_, rows) = run_all_strategies(
+        "SELECT e.name, d.dname, p.pname FROM dept d          LEFT JOIN emp e ON d.id = e.dept_id          LEFT JOIN proj p ON e.dept_id = p.dept_id          ORDER BY d.dname, e.name",
+    );
+    assert_eq!(rows, vec![
+        json!({"name": "ada", "dname": "eng", "pname": "apollo"}),
+        json!({"name": "grace", "dname": "eng", "pname": "apollo"}),
+        json!({"name": null, "dname": "ghost", "pname": null}),
+        json!({"name": "rob", "dname": "legal", "pname": null}),
+        json!({"name": null, "dname": "limbo", "pname": null}),
+        json!({"name": "linus", "dname": "ops", "pname": "gemini"}),
+    ]);
+}

@@ -45,6 +45,8 @@ use crate::wallclock::WallClock;
 
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 1 — the lexer
@@ -2056,7 +2058,7 @@ fn cmp_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 }
 
 /// The text a user sees for a value — not its JSON encoding.
-fn as_text(v: &Value) -> String {
+pub(crate) fn as_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
@@ -2082,7 +2084,7 @@ fn as_text(v: &Value) -> String {
     }
 }
 
-fn num(v: &Value) -> Option<f64> {
+pub(crate) fn num(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.parse().ok(),
@@ -2104,7 +2106,7 @@ fn num(v: &Value) -> Option<f64> {
 /// all, so that distinction is unrepresentable here whatever we choose.
 /// Rendering integral values as integers is the only self-consistent option
 /// available, and it is the one that matches the common case.
-fn from_f64(f: f64) -> Value {
+pub(crate) fn from_f64(f: f64) -> Value {
     if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
         return Value::Number((f as i64).into());
     }
@@ -2848,11 +2850,11 @@ fn aggregate(
 
     // The aggregate's own ORDER BY. Keys are precomputed so the comparator
     // cannot fail halfway through and leave a half-sorted group behind.
-    let ordered: Vec<JoinedRow> = if order_by.is_empty() {
-        rows.to_vec()
+    let ordered = if order_by.is_empty() {
+        None
     } else {
-        let mut keyed: Vec<(Vec<Value>, JoinedRow)> = Vec::with_capacity(rows.len());
-        for r in rows {
+        let mut keyed = Vec::with_capacity(rows.len());
+        for (index, r) in rows.iter().enumerate() {
             let b = bind(r, ctx);
             let mut key = vec![];
             for ob in order_by {
@@ -2868,12 +2870,11 @@ fn aggregate(
                     (None, None) => key.push(Value::Null),
                 }
             }
-            keyed.push((key, r.clone()));
+            keyed.push((key, index));
         }
         keyed.sort_by(|a, b| sort_keys(&a.0, &b.0, order_by));
-        keyed.into_iter().map(|(_, r)| r).collect()
+        Some(keyed)
     };
-    let rows: &[JoinedRow] = &ordered;
 
     // `count(*)` and a bare `count()` count rows; everything else evaluates
     // its first argument per row and skips NULLs, as SQL aggregates do.
@@ -2883,39 +2884,51 @@ fn aggregate(
     let Some(target) = args.first() else {
         bail!("{}() needs an argument", name);
     };
-    let mut vals: Vec<Value> = Vec::with_capacity(rows.len());
-    let mut all_vals: Vec<Value> = Vec::with_capacity(rows.len());
-    for r in rows {
-        let v = eval(target, &bind(r, ctx))?;
-        if !v.is_null() {
-            vals.push(v.clone());
+    let mut seen = HashSet::new();
+    let values = (0..rows.len()).map(|i| {
+        let index = ordered.as_ref().map_or(i, |keys| keys[i].1);
+        eval(target, &bind(&rows[index], ctx))
+    }).filter_map(|result| match result {
+        Ok(value) => {
+            if value.is_null() && lname != "array_agg" {
+                return None;
+            }
+            // Keep the existing representation-sensitive DISTINCT semantics
+            // and preserve the first occurrence, including in ordered arrays.
+            if distinct && !seen.insert(format!("{value:?}")) {
+                return None;
+            }
+            Some(Ok(value))
         }
-        all_vals.push(v);
+        Err(err) => Some(Err(err)),
+    });
+
+    if lname == "count" {
+        let mut count = 0usize;
+        for value in values {
+            value?;
+            count += 1;
+        }
+        return Ok(from_f64(count as f64));
     }
-    if distinct {
-        let mut seen: Vec<String> = vec![];
-        vals.retain(|v| {
-            let k = format!("{:?}", v);
-            if seen.contains(&k) { false } else { seen.push(k); true }
-        });
-        let mut seen2: Vec<String> = vec![];
-        all_vals.retain(|v| {
-            let k = format!("{:?}", v);
-            if seen2.contains(&k) { false } else { seen2.push(k); true }
-        });
-    }
-    Ok(match lname.as_str() {
-        "count" => from_f64(vals.len() as f64),
-        "sum" | "avg" => {
-            let nums: Vec<f64> = vals.iter().filter_map(num).collect();
-            if nums.is_empty() {
-                Value::Null
-            } else if lname == "sum" {
-                from_f64(nums.iter().sum())
-            } else {
-                from_f64(nums.iter().sum::<f64>() / nums.len() as f64)
+    if matches!(lname.as_str(), "sum" | "avg") {
+        let mut count = 0usize;
+        let mut sum = -0.0;
+        for value in values {
+            if let Some(number) = num(&value?) {
+                sum += number;
+                count += 1;
             }
         }
+        return Ok(match count {
+            0 => Value::Null,
+            _ if lname == "avg" => from_f64(sum / count as f64),
+            _ => from_f64(sum),
+        });
+    }
+
+    let vals = values.collect::<Result<Vec<_>>>()?;
+    Ok(match lname.as_str() {
         "min" | "max" => {
             let mut best: Option<Value> = None;
             for v in vals {
@@ -2948,7 +2961,7 @@ fn aggregate(
         }
         // array_agg keeps NULLs, as Postgres does.
         "array_agg" => {
-            if all_vals.is_empty() { Value::Null } else { Value::Array(all_vals) }
+            if vals.is_empty() { Value::Null } else { Value::Array(vals) }
         }
         "bool_and" | "every" => {
             if vals.is_empty() {
@@ -3129,12 +3142,13 @@ fn unique_key(taken: &[OutCol], name: &str) -> String {
     format!("{name}\u{1}{}", taken.len())
 }
 
-/// A joined row, owned: `(binding, row-or-NULL)` per source table.
-type JoinedRow = Vec<(String, Option<Value>)>;
+/// Bindings hold immutable source rows by reference count. A one-to-many
+/// join can carry the same document in many result rows without copying it.
+type JoinedRow = Vec<(String, Option<Rc<Value>>)>;
 
 fn bind<'a>(row: &'a JoinedRow, ctx: EvalCtx<'a>) -> Bound<'a> {
     Bound {
-        parts: row.iter().map(|(b, v)| (b.clone(), v.as_ref())).collect(),
+        parts: row.iter().map(|(b, v)| (b.clone(), v.as_deref())).collect(),
         ctx,
     }
 }
@@ -3394,7 +3408,7 @@ fn execute_set_ops<'a>(
     let projected: Vec<(Map<String, Value>, JoinedRow)> = left
         .into_iter()
         .map(|m| {
-            let src: JoinedRow = vec![(String::new(), Some(Value::Object(m.clone())))];
+            let src: JoinedRow = vec![(String::new(), Some(Rc::new(Value::Object(m.clone()))))];
             (m, src)
         })
         .collect();
@@ -3495,7 +3509,7 @@ fn execute_inner<'a>(
         None => {
             // `SELECT 1` with no FROM is one row with no columns — which is
             // how a client's liveness probe is written.
-            Box::new(VecLeft { rows: vec![vec![]], at: 0 })
+            Box::new(VecLeft::new(vec![vec![]]))
         }
         Some(t) => {
             let rel = fetch(t, resolve, ctx)?;
@@ -3534,7 +3548,6 @@ fn execute_inner<'a>(
         Some(t) => vec![t.binding()],
     };
     let last = sel.joins.len().saturating_sub(1);
-    let mut rows: Vec<JoinedRow> = vec![];
     let mut base_pulled: Option<usize> = None;
     let mut base_kept: Option<usize> = None;
 
@@ -3572,7 +3585,7 @@ fn execute_inner<'a>(
                     base_kept = Some(kept);
                 }
             }
-            left_src = Box::new(VecLeft { rows: out, at: 0 });
+            left_src = Box::new(VecLeft::new(out));
             continue;
         }
 
@@ -3600,7 +3613,7 @@ fn execute_inner<'a>(
                         base_kept = Some(kept);
                     }
                 }
-                left_src = Box::new(VecLeft { rows: buffered, at: 0 });
+                left_src = Box::new(VecLeft::new(buffered));
                 indexed = right_rel.probe(name, &values);
                 if indexed.is_some() {
                     plan.notes.push(format!("Index lookup on {}.{} for {} driving rows", rb, name, values.len()));
@@ -3617,7 +3630,8 @@ fn execute_inner<'a>(
             binding: rb.clone(),
             rows: right_all.len(),
         });
-        let right_rows = prefilter(right_all, &rb, &push, &mut plan, ctx)?;
+        let right_rows: Vec<_> = prefilter(right_all, &rb, &push, &mut plan, ctx)?
+            .into_iter().map(Rc::new).collect();
 
         // The filter can only be evaluated once every binding it reads is
         // bound, so it fuses into the FINAL join and nowhere earlier. The
@@ -3662,14 +3676,13 @@ fn execute_inner<'a>(
                 base_kept = Some(kept);
             }
         }
-        rows = out;
         // The next join reads this join's output, which is already whole.
-        left_src = Box::new(VecLeft { rows: std::mem::take(&mut rows), at: 0 });
+        left_src = Box::new(VecLeft::new(out));
     }
 
     // Recover the rows from the last source, and record what the streamed
     // base relation actually delivered.
-    rows = left_src.take_rows();
+    let mut rows = left_src.take_rows();
     if let Some(i) = base_scan_at {
         if let (Some(pulled), Some(kept)) = (base_pulled, base_kept) {
             if let Some(Stage::Scan { rows: r, .. }) = plan.stages.get_mut(i) {
@@ -3724,23 +3737,29 @@ fn execute_inner<'a>(
         // change between runs of the same query on the same data.
         let mut groups: Vec<(Vec<Value>, Vec<JoinedRow>)> = vec![];
         if grouping {
+            // Hashing identifies candidate groups. Mixed-type SQL equality is
+            // non-transitive, so confirm against representatives in insertion
+            // order and keep the same first match as a full group scan.
+            let mut buckets: HashMap<Vec<Option<sqljoin::HKey>>, Vec<usize>> = HashMap::new();
             for r in rows {
                 let b = bind(&r, ctx);
                 let mut key = Vec::with_capacity(sel.group_by.len());
                 for g in &sel.group_by {
                     key.push(eval(g, &b)?);
                 }
-                match groups.iter_mut().find(|(k, _)| {
-                    k.len() == key.len()
-                        && k.iter().zip(&key).all(|(a, b)| {
-                            // NULLs group TOGETHER, which is what GROUP BY
-                            // does even though `NULL = NULL` is UNKNOWN.
-                            (a.is_null() && b.is_null())
-                                || matches!(cmp_values(a, b), Some(std::cmp::Ordering::Equal))
-                        })
-                }) {
-                    Some((_, bucket)) => bucket.push(r),
-                    None => groups.push((key, vec![r])),
+                let bucket = buckets.entry(key.iter().map(sqljoin::hkey).collect()).or_default();
+                let existing = bucket.iter().copied().find(|&i| {
+                    groups[i].0.iter().zip(&key).all(|(a, b)| {
+                        // NULLs share a group even though NULL = NULL is UNKNOWN.
+                        (a.is_null() && b.is_null())
+                            || matches!(cmp_values(a, b), Some(std::cmp::Ordering::Equal))
+                    })
+                });
+                if let Some(i) = existing {
+                    groups[i].1.push(r);
+                } else {
+                    bucket.push(groups.len());
+                    groups.push((key, vec![r]));
                 }
             }
         } else {
@@ -4104,9 +4123,14 @@ fn finish(
 /// produces. It is the same trap that made the first predicate-pushdown
 /// attempt wrong, in a different place.
 fn keep_row(cand: &JoinedRow, post: Option<&Expr>, removed: &mut usize, ctx: EvalCtx) -> Result<bool> {
+    if post.is_none() { return Ok(true); }
+    keep_bound(&bind(cand, ctx), post, removed)
+}
+
+fn keep_bound(scope: &Bound, post: Option<&Expr>, removed: &mut usize) -> Result<bool> {
     let Some(p) = post else { return Ok(true) };
     // Only TRUE keeps a row, exactly as a standalone `WHERE` stage does.
-    if truthy(&eval(p, &bind(cand, ctx))?) == Some(true) {
+    if truthy(&eval(p, scope)?) == Some(true) {
         Ok(true)
     } else {
         *removed += 1;
@@ -4124,7 +4148,7 @@ fn emit_unmatched_right(
     out: &mut Vec<JoinedRow>,
     kind: JoinKind,
     left_bindings: &[String],
-    right_rows: &[Value],
+    right_rows: &[Rc<Value>],
     right_matched: &[bool],
     rb: &str,
     post: Option<&Expr>,
@@ -4192,7 +4216,7 @@ fn join_lateral(
                 named.entry(name).or_insert(m.get(&c.key).cloned().unwrap_or(Value::Null));
             }
             let mut cand = left.clone();
-            cand.push((rb.clone(), Some(Value::Object(named))));
+            cand.push((rb.clone(), Some(Rc::new(Value::Object(named)))));
             let on_ok = match &join.on {
                 Some(on) => truthy(&eval(on, &bind(&cand, ctx))?) == Some(true),
                 None => true,
@@ -4226,7 +4250,7 @@ fn join_nested_loop(
     left_src: &mut dyn LeftSource,
     left_bindings: &[String],
     join: &Join,
-    right_rows: &[Value],
+    right_rows: &[Rc<Value>],
     rb: &str,
     budget: Option<usize>,
     post: Option<&Expr>,
@@ -4248,35 +4272,39 @@ fn join_nested_loop(
         }
     } {
         consumed += 1;
-        let left = &left;
-        // Decided by the ON clause ALONE. See `keep_row` for why the
-        // post-join filter must not touch this.
+        // Reuse the scope while testing candidate pairs. Only a surviving
+        // pair owns an output row.
+        let mut scope = bind(&left, ctx);
+        let slot = scope.parts.len();
+        scope.parts.push((rb.to_owned(), None));
         let mut matched = false;
         for (ri, right) in right_rows.iter().enumerate() {
-            let mut cand: JoinedRow = left.clone();
-            cand.push((rb.to_string(), Some(right.clone())));
+            scope.parts[slot].1 = Some(right);
             let joins_here = match &join.on {
                 // CROSS JOIN has no predicate: every pair survives.
                 None => true,
                 // An ON that evaluates to UNKNOWN does NOT join, exactly
                 // as in SQL. Treating UNKNOWN as a match would invent
                 // pairings out of missing data.
-                Some(on) => truthy(&eval(on, &bind(&cand, ctx))?) == Some(true),
+                Some(on) => truthy(&eval(on, &scope)?) == Some(true),
             };
             if joins_here {
                 matched = true;
                 right_matched[ri] = true;
-                if keep_row(&cand, post, &mut removed, ctx)? {
-                    out.push(cand);
+                if keep_bound(&scope, post, &mut removed)? {
+                    let mut output = left.clone();
+                    output.push((rb.to_owned(), Some(Rc::clone(right))));
+                    out.push(output);
                 }
             }
         }
         // LEFT/FULL: an unmatched left row survives with a NULL right.
         if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
-            let mut cand: JoinedRow = left.clone();
-            cand.push((rb.to_string(), None));
-            if keep_row(&cand, post, &mut removed, ctx)? {
-                out.push(cand);
+            scope.parts[slot].1 = None;
+            if keep_bound(&scope, post, &mut removed)? {
+                let mut output = left;
+                output.push((rb.to_owned(), None));
+                out.push(output);
             }
         }
     }
@@ -4306,7 +4334,7 @@ fn join_hash(
     left_src: &mut dyn LeftSource,
     left_bindings: &[String],
     join: &Join,
-    right_rows: &[Value],
+    right_rows: &[Rc<Value>],
     rb: &str,
     keys: &[(Expr, Expr)],
     budget: Option<usize>,
@@ -4316,14 +4344,14 @@ fn join_hash(
     debug_assert!(!keys.is_empty(), "the planner must not choose Hash with no keys");
 
     // ── build: the right relation, keyed ────────────────────────────────────
+    let mut build_scope = Bound { parts: vec![(rb.to_owned(), None)], ctx };
     let side = sqljoin::HashSide::build(right_rows.len(), |i| {
         // A right key reads only the right binding — that is what the planner
         // proved — so binding the row alone is sufficient and correct.
-        let one: JoinedRow = vec![(rb.to_string(), Some(right_rows[i].clone()))];
-        let b = bind(&one, ctx);
+        build_scope.parts[0].1 = Some(&right_rows[i]);
         let mut k = Vec::with_capacity(keys.len());
         for (_, right_expr) in keys {
-            match sqljoin::hkey(&eval(right_expr, &b)?) {
+            match sqljoin::hkey(&eval(right_expr, &build_scope)?) {
                 Some(h) => k.push(h),
                 // A NULL anywhere in the key means this row joins nothing.
                 None => return Ok(None),
@@ -4346,12 +4374,11 @@ fn join_hash(
         }
     } {
         consumed += 1;
-        let left = &left;
-        let lb = bind(left, ctx);
+        let mut scope = bind(&left, ctx);
         let mut lk = Vec::with_capacity(keys.len());
         let mut null_key = false;
         for (left_expr, _) in keys {
-            match sqljoin::hkey(&eval(left_expr, &lb)?) {
+            match sqljoin::hkey(&eval(left_expr, &scope)?) {
                 Some(h) => lk.push(h),
                 None => {
                     null_key = true;
@@ -4361,32 +4388,34 @@ fn join_hash(
         }
 
         let mut matched = false;
-        // A NULL key matches nothing, so the bucket is not consulted. A
-        // shortcut, not a safeguard: the confirm step below would reject
-        // those pairs anyway, since `NULL = NULL` is UNKNOWN.
+        let slot = scope.parts.len();
+        scope.parts.push((rb.to_owned(), None));
         if !null_key {
             for &ri in side.probe(&lk) {
-                let mut cand: JoinedRow = left.clone();
-                cand.push((rb.to_string(), Some(right_rows[ri].clone())));
-                // Confirm. The bucket only suggested this pair.
+                let right = &right_rows[ri];
+                scope.parts[slot].1 = Some(right);
+                // Confirm against the original ON predicate.
                 let joins_here = match &join.on {
                     None => true,
-                    Some(on) => truthy(&eval(on, &bind(&cand, ctx))?) == Some(true),
+                    Some(on) => truthy(&eval(on, &scope)?) == Some(true),
                 };
                 if joins_here {
                     matched = true;
                     right_matched[ri] = true;
-                    if keep_row(&cand, post, &mut removed, ctx)? {
-                        out.push(cand);
+                    if keep_bound(&scope, post, &mut removed)? {
+                        let mut output = left.clone();
+                        output.push((rb.to_owned(), Some(Rc::clone(right))));
+                        out.push(output);
                     }
                 }
             }
         }
         if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
-            let mut cand: JoinedRow = left.clone();
-            cand.push((rb.to_string(), None));
-            if keep_row(&cand, post, &mut removed, ctx)? {
-                out.push(cand);
+            scope.parts[slot].1 = None;
+            if keep_bound(&scope, post, &mut removed)? {
+                let mut output = left;
+                output.push((rb.to_owned(), None));
+                out.push(output);
             }
         }
     }
@@ -4422,8 +4451,7 @@ fn prefilter(
     let in_rows = rows.len();
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
-        let one: JoinedRow = vec![(binding.to_string(), Some(row))];
-        let b = bind(&one, ctx);
+        let b = Bound { parts: vec![(binding.to_owned(), Some(&row))], ctx };
         let mut keep = true;
         for p in preds {
             // Only TRUE keeps a row, exactly as in `WHERE`. Treating UNKNOWN
@@ -4437,10 +4465,7 @@ fn prefilter(
             }
         }
         if keep {
-            // Unwrap the row back out of the single-binding wrapper.
-            if let Some((_, Some(v))) = one.into_iter().next() {
-                kept.push(v);
-            }
+            kept.push(row);
         }
     }
     plan.push(Stage::Prefilter {
@@ -4612,7 +4637,7 @@ impl<'a> LeftSource for StreamLeft<'a> {
     fn next_left(&mut self) -> Result<Option<JoinedRow>> {
         while let Some(row) = self.rel.next_row()? {
             self.pulled += 1;
-            let one: JoinedRow = vec![(self.binding.clone(), Some(row))];
+            let one: JoinedRow = vec![(self.binding.clone(), Some(Rc::new(row)))];
             if !self.preds.is_empty() {
                 let b = bind(&one, self.ctx);
                 let mut keep = true;
@@ -4655,28 +4680,26 @@ impl<'a> LeftSource for StreamLeft<'a> {
 /// An already-materialised left side: the output of a previous join, or a
 /// base relation in a query the streaming path does not cover.
 struct VecLeft {
-    rows: Vec<JoinedRow>,
-    at: usize,
+    rows: std::vec::IntoIter<JoinedRow>,
+}
+
+impl VecLeft {
+    fn new(rows: Vec<JoinedRow>) -> Self {
+        Self { rows: rows.into_iter() }
+    }
 }
 
 impl LeftSource for VecLeft {
     fn next_left(&mut self) -> Result<Option<JoinedRow>> {
-        let r = self.rows.get(self.at).cloned();
-        if r.is_some() {
-            self.at += 1;
-        }
-        Ok(r)
+        Ok(self.rows.next())
     }
+
     fn hint(&self) -> Option<usize> {
-        Some(self.rows.len().saturating_sub(self.at))
+        Some(self.rows.len())
     }
+
     fn take_rows(&mut self) -> Vec<JoinedRow> {
-        let mut v = std::mem::take(&mut self.rows);
-        if self.at > 0 {
-            v = v.split_off(self.at);
-        }
-        self.at = 0;
-        v
+        std::mem::take(&mut self.rows).collect()
     }
 }
 

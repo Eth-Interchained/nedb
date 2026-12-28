@@ -42,7 +42,7 @@ pub(crate) fn load(root: &Path, dek: Option<&Dek>) -> Result<Option<Checkpoint>>
     ensure!(mode == u8::from(dek.is_some()), "hydration checkpoint encryption mode differs from store");
     let payload = &frame[body_start..];
     ensure!(blake2b(payload).as_bytes() == &frame[MAGIC.len() + 1..body_start], "hydration checkpoint checksum mismatch");
-    let checkpoint: Checkpoint = match dek {
+    let mut checkpoint: Checkpoint = match dek {
         Some(key) => serde_json::from_slice(&decrypt(payload, key)?)?,
         None => serde_json::from_slice(payload)?,
     };
@@ -50,14 +50,34 @@ pub(crate) fn load(root: &Path, dek: Option<&Dek>) -> Result<Option<Checkpoint>>
         // A frame checksum is not authentication. Verify each plaintext
         // object against its content hash before it can enter the live cache.
         // Encrypted checkpoints authenticate the entire payload with the DEK.
-        for node in &checkpoint.nodes {
-            let mut unhashed = node.clone();
-            unhashed.hash.clear();
-            ensure!(blake2b(&serde_json::to_vec(&unhashed)?) == node.hash,
-                "hydration checkpoint contains an invalid object hash");
-        }
+        verify_plaintext_nodes(&mut checkpoint.nodes)?;
     }
     Ok(Some(checkpoint))
+}
+
+fn verify_plaintext_nodes(nodes: &mut [Node]) -> Result<()> {
+    let verify = |buffer: &mut Vec<u8>, node: &mut Node| {
+        // The storage hash omits the hash field. Restore it before handling
+        // a serialization error, and reuse the worker's serialization buffer.
+        let expected = std::mem::take(&mut node.hash);
+        buffer.clear();
+        let serialized = serde_json::to_writer(&mut *buffer, node);
+        node.hash = expected;
+        serialized?;
+        ensure!(blake2b(buffer) == node.hash,
+            "hydration checkpoint contains an invalid object hash");
+        Ok(())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        nodes.par_iter_mut().with_min_len(128).try_for_each_init(Vec::new, verify)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut buffer = Vec::new();
+        nodes.iter_mut().try_for_each(|node| verify(&mut buffer, node))
+    }
 }
 
 pub(crate) fn write(root: &Path, dek: Option<&Dek>, checkpoint: &Checkpoint) -> Result<()> {
@@ -101,4 +121,25 @@ pub(crate) fn write(root: &Path, dek: Option<&Dek>, checkpoint: &Checkpoint) -> 
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_checkpoint_rejects_a_changed_object_even_with_a_valid_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Db::in_memory();
+        let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
+        let mut checkpoint = Checkpoint { seq: node.seq + 1, head: db.head(), nodes: vec![node] };
+        write(dir.path(), None, &checkpoint).unwrap();
+        let loaded = load(dir.path(), None).unwrap().unwrap();
+        assert_eq!(loaded.nodes[0].hash, checkpoint.nodes[0].hash);
+
+        checkpoint.nodes[0].data["n"] = serde_json::json!(8);
+        write(dir.path(), None, &checkpoint).unwrap();
+        let error = load(dir.path(), None).err().unwrap();
+        assert!(error.to_string().contains("invalid object hash"));
+    }
 }

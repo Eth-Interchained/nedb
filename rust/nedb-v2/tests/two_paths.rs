@@ -38,6 +38,27 @@ fn batch(coll: &str, prefix: &str, n: usize, payload: &str) -> Vec<(String, Stri
         .collect()
 }
 
+// Size the writer on a separate store before observing the read lane. Faster
+// implementations and runners still have to clear the same 50 ms instrument
+// floor and the same read-to-write latency bound in the measured interval.
+fn calibrated_batch_size(payload: &str) -> usize {
+    let mut count = 500;
+    loop {
+        let probe = Db::in_memory();
+        let mut fastest = Duration::MAX;
+        for pass in 0..2 {
+            let ops = batch("calibration", &format!("probe-{pass}"), count, payload);
+            let start = Instant::now();
+            probe.put_batch(ops).expect("calibration batch");
+            fastest = fastest.min(start.elapsed());
+        }
+        if fastest >= Duration::from_millis(150) || count >= 8000 {
+            return count;
+        }
+        count *= 2;
+    }
+}
+
 #[test]
 fn reads_proceed_during_write_batches() {
     let db = Arc::new(Db::in_memory());
@@ -65,15 +86,12 @@ fn reads_proceed_during_write_batches() {
         let batches_done = Arc::clone(&batches_done);
         let min_batch_ms = Arc::clone(&min_batch_ms);
         std::thread::spawn(move || {
-            // 4 KiB payloads: the batch must stay heavy enough that
-            // its commit cannot fall under the 50 ms discrimination
-            // floor on a fast idle box (500 x 256 B commits in ~30 ms
-            // in-memory here, which trips the guard below without
-            // exercising anything). The floor itself is unchanged.
             let payload = "x".repeat(4096);
+            let batch_size = calibrated_batch_size(&payload);
+            eprintln!("two_paths: calibrated {batch_size} rows per batch");
             let mut round = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                let ops = batch("t", &format!("r{round}"), 500, &payload);
+                let ops = batch("t", &format!("r{round}"), batch_size, &payload);
                 let t0 = Instant::now();
                 db.put_batch(ops).expect("writer batch");
                 let ms = t0.elapsed().as_millis() as u64;

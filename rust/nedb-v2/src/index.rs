@@ -162,6 +162,7 @@ fn decode_id(name: &str) -> String {
 /// Read path: `write_buf` checked first (latest value), then disk.
 /// This eliminates per-PUT `fs::rename` from the hot path, fixing concurrent write contention.
 pub struct IdIndex {
+    pub(crate) watches: crate::covering::PointerWatches,
     root:      PathBuf,
     /// In-memory store: (coll, id) → hash. None = disk-backed (normal mode).
     mem:       Option<Arc<dashmap::DashMap<(String, String), String>>>,
@@ -195,7 +196,7 @@ impl IdIndex {
     pub fn new(db_root: &Path) -> Result<Self> {
         let root = db_root.join("indexes");
         fs::create_dir_all(&root)?;
-        Ok(Self { root, mem: None, hydrated: OnceLock::new(), verified: AtomicBool::new(false), hydration_changes: None, write_buf: Arc::new(dashmap::DashMap::new()),
+        Ok(Self { watches: Default::default(), root, mem: None, hydrated: OnceLock::new(), verified: AtomicBool::new(false), hydration_changes: None, write_buf: Arc::new(dashmap::DashMap::new()),
                   flush_lock: std::sync::Mutex::new(()) })
     }
 
@@ -203,6 +204,7 @@ impl IdIndex {
     pub fn in_memory() -> Self {
         Self {
             root:      PathBuf::from(":memory:"),
+            watches: Default::default(),
             mem:       Some(Arc::new(dashmap::DashMap::new())),
             hydrated:  OnceLock::new(),
             verified: AtomicBool::new(false),
@@ -218,6 +220,10 @@ impl IdIndex {
 
     pub(crate) fn is_hydrated(&self) -> bool {
         self.verified.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        !self.write_buf.is_empty()
     }
 
     pub(crate) fn pointers_ready(&self) -> bool {
@@ -448,8 +454,11 @@ impl IdIndex {
                         if let Some(parent) = path.parent() {
                             fs::create_dir_all(parent)?;
                         }
-                        let tmp = path.with_extension("tmp");
-                        if let Err(e) = fs::write(&tmp, hash) {
+                        // Keep dotted and maximum-length legacy IDs independent.
+                        static TEMP_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let tmp = path.with_file_name(format!("%WAL-{}-{}.tmp", std::process::id(),
+                            TEMP_NUMBER.fetch_add(1, Ordering::Relaxed)));
+                        if let Err(e) = crate::durability::write_and_sync(&tmp, hash.as_bytes()) {
                             // A partial/empty tmp must not be left behind on a
                             // full disk — it consumes the very space needed to
                             // retry, and it is not a valid index leaf.
@@ -484,6 +493,22 @@ impl IdIndex {
                 }
             })
             .collect();
+
+        // Keep all WAL entries retryable if publication of any directory fails.
+        let mut directories = std::collections::BTreeSet::new();
+        for (((coll, id), value), result) in entries.iter().zip(&results) {
+            if result.is_err() { continue; }
+            let dir = self.path(coll, id).parent().expect("ID shard").to_owned();
+            if value.is_none() {
+                match fs::metadata(&dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+            }
+            directories.insert(dir);
+        }
+        crate::durability::sync_directories(directories, self.root.parent().unwrap_or(&self.root))?;
 
         // Clear flushed entries — but ONLY when the write SUCCEEDED, and only
         // when the buffered value is still the exact value we flushed. An
@@ -593,6 +618,125 @@ impl IdIndex {
         Some(h)
     }
 
+    fn checked_hash(data: &str) -> Result<String> {
+        let hash = data.trim();
+        anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "invalid ID pointer");
+        Ok(hash.to_owned())
+    }
+
+    // A covering scan must distinguish an unreadable pointer from an absent row.
+    // Serialize the inventory with WAL drains. Journal stamps cover foreground writes.
+    pub(crate) fn published_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
+        let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.read_cover_pointer(coll, id)
+    }
+
+    fn read_cover_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
+        if self.mem.is_some() || self.hydrated.get().is_some() {
+            return Ok(self.get(coll, id));
+        }
+        let key = (coll.to_owned(), id.to_owned());
+        if let Some(entry) = self.write_buf.get(&key) {
+            return Ok(entry.value().clone());
+        }
+        let path = self.path(coll, id);
+        let mut result = fs::read_to_string(&path);
+        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            let raw = self.raw_path(coll, id);
+            if path != raw { result = fs::read_to_string(raw); }
+        }
+        match result {
+            Ok(data) => Ok(Some(Self::checked_hash(&data)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn cover_snapshot(&self, coll: &str) -> Result<BTreeMap<String, String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        use rayon::prelude::*;
+        #[cfg(target_arch = "wasm32")]
+        use crate::rayon_compat::prelude::*;
+
+        let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let bytes = std::sync::atomic::AtomicUsize::new(0);
+        let charge = |id: &str| -> Result<()> {
+            let size = 160 + id.len();
+            anyhow::ensure!(bytes.fetch_add(size, Ordering::Relaxed) + size <= 4 << 20,
+                "covering pointer inventory exceeds budget");
+            Ok(())
+        };
+        let mut pointers = BTreeMap::new();
+        if let Some(mem) = &self.mem {
+            for entry in mem.iter().filter(|e| e.key().0 == coll) {
+                charge(&entry.key().1)?;
+                pointers.insert(entry.key().1.clone(), entry.value().clone());
+            }
+            return Ok(pointers);
+        }
+        if let Some(hydrated) = self.hydrated.get() {
+            if let Some(rows) = hydrated.get(coll) {
+                for (id, hash) in rows.iter() {
+                    charge(id)?;
+                    pointers.insert(id.clone(), hash.clone());
+                }
+            }
+            return Ok(pointers);
+        }
+
+        let shards = match fs::read_dir(self.root.join(coll).join("id")) {
+            Ok(entries) => {
+                let mut paths = Vec::new();
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() { paths.push(entry.path()); }
+                }
+                paths
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut overlay = HashMap::new();
+        for e in self.write_buf.iter().filter(|e| e.key().0 == coll) {
+            charge(&e.key().1)?;
+            overlay.insert(e.key().1.clone(), e.value().clone());
+        }
+        // Visit each shard once. Read its pointer while the directory entry is
+        // in hand. Legacy duplicate filenames obey the same encoded-first rule
+        // as point reads. The WAL supersedes any older disk pointer.
+        let read_shard = |shard: &PathBuf| -> Result<Vec<(String, String)>> {
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(shard)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".tmp") { continue; }
+                let id = decode_id(&name);
+                if overlay.contains_key(&id) { continue; }
+                charge(&id)?;
+                let canonical = self.path(coll, &id);
+                let hash = if entry.path() == canonical {
+                    Self::checked_hash(&fs::read_to_string(canonical)?)?
+                } else {
+                    // Includes raw legacy files and misplaced leaves. Match the
+                    // authoritative lookup; arbitrary extra files cannot add IDs.
+                    let Some(hash) = self.read_cover_pointer(coll, &id)? else { continue };
+                    hash
+                };
+                entries.push((id, hash));
+            }
+            Ok(entries)
+        };
+        let reads: Result<Vec<_>> = if shards.len() >= 8 {
+            shards.par_iter().map(read_shard).collect()
+        } else {
+            shards.iter().map(read_shard).collect()
+        };
+        for entries in reads? { pointers.extend(entries); }
+        pointers.extend(overlay.into_iter().filter_map(|(id, h)| h.map(|hash| (id, hash))));
+        Ok(pointers)
+    }
+
     /// Set the current object hash for a document.
     /// Disk mode: writes to WAL buffer only (zero I/O on hot path).
     /// Background ticker flushes WAL to disk every 1s via Rayon.
@@ -602,6 +746,10 @@ impl IdIndex {
 
     /// Publish a live ID and return the replaced hash when hydrated.
     pub(crate) fn set_with_previous(&self, coll: &str, id: &str, hash: &str) -> Result<Option<String>> {
+        self.watches.publish(coll, id, || self.set_pointer(coll, id, hash))
+    }
+
+    fn set_pointer(&self, coll: &str, id: &str, hash: &str) -> Result<Option<String>> {
         if let Some(ref mem) = self.mem {
             mem.insert((coll.to_string(), id.to_string()), hash.to_string());
             return Ok(None);
@@ -705,6 +853,10 @@ impl IdIndex {
 
     /// Remove a live ID and return the removed hash when hydrated.
     pub(crate) fn remove_with_previous(&self, coll: &str, id: &str) -> Result<Option<String>> {
+        self.watches.publish(coll, id, || self.remove_pointer(coll, id))
+    }
+
+    fn remove_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
         if let Some(ref mem) = self.mem {
             mem.remove(&(coll.to_string(), id.to_string()));
             return Ok(None);
@@ -948,6 +1100,33 @@ impl SortedIndexes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn covering_snapshot_honors_encoded_precedence_and_wal_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = IdIndex::new(dir.path()).unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        index.set("docs", "visit:1", &a).unwrap();
+        index.set("docs", "gone", &a).unwrap();
+        index.flush_write_buf();
+        #[cfg(unix)] {
+            let encoded = index.path("docs", "visit:1");
+            let raw = index.raw_path("docs", "visit:1");
+            fs::create_dir_all(raw.parent().unwrap()).unwrap();
+            fs::rename(&encoded, &raw).unwrap();
+            assert_eq!(index.cover_snapshot("docs").unwrap()["visit:1"], a);
+            fs::write(&encoded, &b).unwrap();
+            assert_eq!(index.cover_snapshot("docs").unwrap()["visit:1"], b);
+        }
+        index.remove("docs", "gone").unwrap();
+        index.set("docs", "new", &b).unwrap();
+        let snapshot = index.cover_snapshot("docs").unwrap();
+        assert_eq!(snapshot["new"], b);
+        assert!(!snapshot.contains_key("gone"));
+        fs::write(index.path("docs", "visit:1"), "broken").unwrap();
+        assert!(index.cover_snapshot("docs").is_err());
+    }
+
     #[test]
     fn foreground_reads_reuse_verified_pointers_before_publication() {
         let dir = tempfile::tempdir().unwrap();

@@ -47,31 +47,34 @@ def sql_values():
         'SELECT "items"."value" FROM "items"'
     ))
 
-def generation():
-    try:
-        return checkpoint.stat().st_mtime_ns
-    except FileNotFoundError:
-        return None
-
 def wait_for_checkpoint(previous=None, *, values=None):
     deadline = time.monotonic() + 15
+    current = actual = None
     while time.monotonic() < deadline:
-        current = generation()
-        if current is not None and current != previous:
-            if values is None:
-                return current
-            # This fixture is unencrypted. Inspect its payload to prove the
-            # worker published the final edits, independent of replay on open.
-            header_length = len(b"NEDB-LIVE-1\0") + 1 + 64
-            payload = json.loads(checkpoint.read_bytes()[header_length:])
-            actual = {
-                node["id"]: node["data"]["value"] for node in payload["nodes"]
-                if node["coll"] == "items"
-            }
-            if actual == values:
-                return current
+        try:
+            # The writer fsyncs a temporary file then replaces the canonical
+            # name. Two generations can share a timestamp and identical bytes.
+            # Stat and read the same descriptor across a concurrent rename.
+            with checkpoint.open("rb") as fh:
+                stat = os.fstat(fh.fileno())
+                current = (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
+                if current != previous:
+                    if values is None:
+                        return current
+                    header_length = len(b"NEDB-LIVE-1\0") + 1 + 64
+                    payload = json.loads(fh.read()[header_length:])
+                    actual = {
+                        node["id"]: node["data"]["value"] for node in payload["nodes"]
+                        if node["coll"] == "items"
+                    }
+                    if actual == values:
+                        return current
+        except FileNotFoundError:
+            pass
         time.sleep(0.02)
-    raise AssertionError("expected checkpoint generation did not reach disk")
+    raise AssertionError(f"checkpoint did not reach expected state; previous={previous}, "
+                         f"observed={current}, expected_values={values}, observed_values={actual}")
+
 """
 
 
@@ -185,7 +188,7 @@ class NativeHydrationCheckpointTests(unittest.TestCase):
             assert db.verify()
         """)
 
-    def test_warm_open_replaces_same_head_checkpoint_in_place(self):
+    def test_warm_open_reads_a_same_head_checkpoint(self):
         self.run_process("""
             put("unchanged", 42)
             db.flush()
@@ -193,21 +196,32 @@ class NativeHydrationCheckpointTests(unittest.TestCase):
         self.run_process("""
             assert sql_values() == [42]
             wait_for_checkpoint(values={"unchanged": 42})
+            (root / "stamp.json").write_text(json.dumps([db.seq(), db.head()]))
         """)
-        # Age only the file metadata. Comparing nanoseconds from the same
-        # timestamp tick could miss a replacement on a coarse filesystem.
-        os.utime(self.checkpoint, (1_234_567_890, 1_234_567_890))
-        previous = self.checkpoint.stat().st_mtime_ns
 
-        self.run_process(f"""
-            before = (db.seq(), db.head())
+        self.run_process("""
+            before = json.loads((root / "stamp.json").read_text())
             assert sql_values() == [42]
-            wait_for_checkpoint({previous}, values={{"unchanged": 42}})
-            assert (db.seq(), db.head()) == before
+            assert [db.seq(), db.head()] == before
             assert db.verify()
         """)
-        self.assertNotEqual(self.checkpoint.stat().st_mtime_ns, previous)
+        # The engine's synchronous warm-hydration test asserts reuse after
+        # canonical verification. This worker can exit before hydration ends.
         self.assertEqual(list(self.checkpoint.parent.iterdir()), [self.checkpoint])
+
+    def test_checkpoint_observer_detects_same_timestamp_replacement(self):
+        self.run_process("""
+            checkpoint = root / "observer-fixture"
+            replacement = root / "observer-replacement"
+            stamp = 1_700_000_000_000_000_000
+            for file in (checkpoint, replacement):
+                file.write_bytes(b"same contents")
+                os.utime(file, ns=(stamp, stamp))
+            previous = wait_for_checkpoint()
+            os.replace(replacement, checkpoint)
+            assert checkpoint.stat().st_mtime_ns == previous[2]
+            assert wait_for_checkpoint(previous) != previous
+        """, hydration=False)
 
     def test_explicit_checkpoint_is_queued_and_replaces_the_current_file(self):
         self.run_process("""

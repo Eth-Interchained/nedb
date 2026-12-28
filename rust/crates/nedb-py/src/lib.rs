@@ -386,9 +386,10 @@ impl NedbCore {
         self.inner.seq.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn flush(&self, py: Python<'_>) {
+    fn flush(&self, py: Python<'_>) -> PyResult<()> {
         let inner = Arc::clone(&self.inner);
-        py.allow_threads(move || inner.flush_all());
+        py.allow_threads(move || inner.try_flush_all().map_err(|e| format!("{e:#}")))
+            .map_err(pyo3::exceptions::PyOSError::new_err)
     }
 
     // ── tip / changefeed ─────────────────────────────────────────────────────────
@@ -457,5 +458,7 @@ impl Drop for NedbCore {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NedbCore>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    let contract = if cfg!(unix) { "files-and-posix-directories" } else { "files" };
+    m.add("FSYNC_CONTRACT", contract)?;
     Ok(())
 }

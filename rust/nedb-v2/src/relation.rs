@@ -82,30 +82,33 @@ impl Scan {
 
     /// True when this scan asks for anything beyond the live collection.
     pub fn is_plain(&self) -> bool {
-        self.as_of.is_none()
-            && self.valid_as_of.is_none()
+        self.as_of.is_none() && self.can_probe_join()
+    }
+
+    pub(crate) fn can_probe_join(&self) -> bool {
+        self.valid_as_of.is_none()
             && self.search.is_none()
             && self.trace.is_none()
             && self.traverse.is_none()
     }
 }
 
-/// A plain live relation on the right of a join. Delay reading documents
-/// until the executor knows whether it needs a scan or indexed candidates.
-pub(crate) struct LiveJoinInput {
+/// A relation without row transforms on the right of a join. Delay reading
+/// documents until the executor knows whether a scan or a probe is needed.
+pub(crate) struct JoinInput {
     db: std::sync::Arc<Db>,
     scan: Scan,
     rows: Option<std::vec::IntoIter<Value>>,
 }
 
-impl LiveJoinInput {
+impl JoinInput {
     pub(crate) fn new(db: std::sync::Arc<Db>, scan: Scan) -> Self {
-        debug_assert!(scan.is_plain());
+        debug_assert!(scan.can_probe_join());
         Self { db, scan, rows: None }
     }
 }
 
-impl crate::sqlselect::Relation for LiveJoinInput {
+impl crate::sqlselect::Relation for JoinInput {
     fn next_row(&mut self) -> anyhow::Result<Option<Value>> {
         let rows = self.rows.get_or_insert_with(|| read_json(&self.db, &self.scan).into_iter());
         Ok(rows.next())
@@ -129,10 +132,18 @@ impl crate::sqlselect::Relation for LiveJoinInput {
         }
         let coll = &self.scan.coll;
         let mut nodes: Vec<Node> = if field == "_id" {
-            strings.into_iter().filter_map(|id| self.db.get(coll, id)).collect()
+            strings.into_iter().filter_map(|id| match self.scan.as_of {
+                Some(seq) => self.db.get_as_of(coll, id, seq),
+                None => self.db.get(coll, id),
+            }).collect()
         } else {
             let keys = strings.into_iter().map(|s| Value::String(s.into())).collect::<Vec<_>>();
-            self.db.index_lookup(coll, field, &keys)?
+            match self.scan.as_of {
+                Some(seq) => self.db.historical_candidates(
+                    coll, field, seq, crate::temporal::Lookup::Values(&keys),
+                )?,
+                None => self.db.index_lookup(coll, field, &keys)?,
+            }
         };
         nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Some(nodes.iter().map(crate::nql::node_to_json).collect())

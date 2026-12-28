@@ -19,10 +19,12 @@ Supported:
   DELETE  FROM <table> WHERE id = <id>
 
 Unsupported SQL features raise ``SQLUnsupportedError`` with a clear message.
-OR conditions, JOINs, subqueries, and aggregates are not yet implemented.
+A historical primary-key INNER JOIN can project a dimension group and one
+SUM, AVG or COUNT(*). Other joins, subqueries and OR conditions are unsupported.
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -228,6 +230,33 @@ def _conditions_to_nql(conditions: List[Tuple[str, str, Any]]) -> Tuple[str, Opt
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
+def _as_of(p: _Parser) -> str:
+    if p.kw("AS") and p.peek_upper(1) == "OF":
+        p.eat_kw("AS")
+        p.eat_kw("OF")
+        # SYSTEM TIME is optional on both engines. Accepting it only in one
+        # spelling is how `AS OF SYSTEM TIME 412` came to work on nedbd and
+        # raise here.
+        if p.peek_upper() == "SYSTEM":
+            p.eat()
+            if p.peek_upper() != "TIME":
+                raise SQLError("AS OF SYSTEM expects TIME")
+            p.eat()
+        tok = p.peek()
+        if tok is None:
+            raise SQLError("AS OF expects a sequence number or a quoted datetime")
+        if tok[0] == "INT":
+            return f"AS OF {p.eat('INT')[1]}"
+        elif tok[0] == "STRING":
+            # Re-quoted for NQL, which spells strings with double quotes. The
+            # lexer has already stripped the SQL quoting.
+            return "AS OF " + _quote(p.eat_value())
+        else:
+            raise SQLError(
+                "AS OF expects a sequence number or a quoted datetime, got %r" % (tok[1],))
+    return ""
+
+
 def sql_to_nql(sql: str) -> str:
     """The NQL translation alone. See :func:`sql_to_nql_projected`."""
     return sql_to_nql_projected(sql)[0]
@@ -302,29 +331,9 @@ def sql_to_nql_projected(sql: str) -> Tuple[str, Optional[List[str]]]:
     # NQL, and the NQL half has always resolved a quoted datetime. Passing it
     # through is the whole fix. (Rust needed the marker plumbing because its
     # SQL evaluator does not route through NQL.)
-    if p.kw("AS") and p.peek_upper(1) == "OF":
-        p.eat_kw("AS")
-        p.eat_kw("OF")
-        # SYSTEM TIME is optional on both engines. Accepting it only in one
-        # spelling is how `AS OF SYSTEM TIME 412` came to work on nedbd and
-        # raise here.
-        if p.peek_upper() == "SYSTEM":
-            p.eat()
-            if p.peek_upper() != "TIME":
-                raise SQLError("AS OF SYSTEM expects TIME")
-            p.eat()
-        tok = p.peek()
-        if tok is None:
-            raise SQLError("AS OF expects a sequence number or a quoted datetime")
-        if tok[0] == "INT":
-            parts.append(f"AS OF {p.eat('INT')[1]}")
-        elif tok[0] == "STRING":
-            # Re-quoted for NQL, which spells strings with double quotes. The
-            # lexer has already stripped the SQL quoting.
-            parts.append('AS OF "%s"' % str(p.eat("STRING")[1]).strip('"\''))
-        else:
-            raise SQLError(
-                "AS OF expects a sequence number or a quoted datetime, got %r" % (tok[1],))
+    marker = _as_of(p)
+    if marker:
+        parts.append(marker)
 
     # WHERE
     search: Optional[str] = None
@@ -356,7 +365,131 @@ def sql_to_nql_projected(sql: str) -> Tuple[str, Optional[List[str]]]:
         n = p.eat("INT")
         parts.append(f"LIMIT {n[1]}")
 
+    if p.peek_upper() == "OFFSET":
+        p.eat()
+        parts.append("OFFSET " + p.eat("INT")[1])
+    if not p.done():
+        raise SQLUnsupportedError(f"unsupported SELECT clause starting at {p.peek_val()!r}")
     return " ".join(parts), projection
+
+
+def _grouped_join(db: Any, p: _Parser) -> List[dict]:
+    """Reference evaluation of a grouped historical inner join on a document ID."""
+    def accept(word):
+        if p.peek_upper() == word:
+            p.eat()
+            return True
+        return False
+
+    def require(word):
+        if not accept(word):
+            raise SQLUnsupportedError(f"expected {word} in a grouped historical join")
+
+    def ident():
+        if not p.peek() or p.peek()[0] != "WORD":
+            raise SQLUnsupportedError("expected a bare identifier in a grouped historical join")
+        return p.eat_ident()
+
+    def alias(default, stops):
+        if accept("AS") or (p.peek() and p.peek()[0] == "WORD" and p.peek_upper() not in stops):
+            return ident()
+        return default
+
+    def source():
+        table = ident()
+        marker = _as_of(p)
+        binding = alias(table, {"INNER", "JOIN", "ON"})
+        return table, marker, binding
+
+    def field(name, binding):
+        parts = name.split(".")
+        if len(parts) != 2 or parts[0].lower() != binding.lower():
+            raise SQLUnsupportedError(f"expected a column qualified by {binding}")
+        return parts[1]
+
+    require("SELECT")
+    group = ident()
+    group_label = alias(group.rsplit(".", 1)[-1], set())
+    require(",")
+    op = ident().lower()
+    if op not in {"sum", "avg", "count"}:
+        raise SQLUnsupportedError("supported grouped reductions are SUM, AVG and COUNT(*)")
+    require("(")
+    measure = "*" if accept("*") else ident()
+    require(")")
+    label = alias(op, {"FROM"})
+    require("FROM")
+    fact, fact_at, f = source()
+    accept("INNER")
+    require("JOIN")
+    dim, dim_at, d = source()
+    require("ON")
+    left = ident()
+    require("=")
+    right = ident()
+    if not fact_at or fact.lower() == dim.lower() or f.lower() == d.lower():
+        raise SQLUnsupportedError("expected a historical fact table joined to a distinct dimension")
+    if left.lower() == d.lower() + "._id":
+        left, right = right, left
+    if field(right, d) != "_id":
+        raise SQLUnsupportedError("expected a join on the dimension document ID")
+    foreign = field(left, f)
+    group_field = field(group, d)
+    if (op == "count") != (measure == "*"):
+        raise SQLUnsupportedError("expected COUNT(*) or a scalar SUM or AVG")
+    measure = None if measure == "*" else field(measure, f)
+    condition = None
+    if accept("WHERE"):
+        condition = field(ident(), f)
+        require("=")
+        if not p.peek() or p.peek()[0] != "STRING":
+            raise SQLUnsupportedError("expected a string equality on the historical fact table")
+        literal = p.eat_value()
+    require("GROUP")
+    require("BY")
+    if field(ident(), d) != group_field or not p.done() or group_label == label:
+        raise SQLUnsupportedError("expected one dimension grouping column and two distinct result labels")
+
+    facts = sorted(db.query(f"FROM {fact} {fact_at}"), key=lambda row: row["_id"])
+    dims = {row["_id"]: row for row in db.query(f"FROM {dim} {dim_at}")}
+    groups = {}
+    for row in facts:
+        if condition is not None:
+            val = row.get(condition)
+            if val is not None and not isinstance(val, str):
+                raise SQLUnsupportedError("the reference grouped join requires text predicate values")
+            if val != literal:
+                continue
+        key = row.get(foreign)
+        if key is not None and not isinstance(key, str):
+            raise SQLUnsupportedError("the reference grouped join requires text foreign keys")
+        if key not in dims:
+            continue
+        group_value = dims[key].get(group_field)
+        if group_value is not None and not isinstance(group_value, str):
+            raise SQLUnsupportedError("the reference grouped join requires text or null group keys")
+        total, count = groups.setdefault(group_value, [-0.0, 0])
+        if op == "count":
+            groups[group_value][1] += 1
+        else:
+            value = row.get(measure)
+            if isinstance(value, str) and (value.strip() != value or "_" in value):
+                continue
+            try:
+                value = float(value)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            groups[group_value] = [total + value, count + 1]
+    result = []
+    for key, (total, count) in groups.items():
+        value = count if op == "count" else (total if op == "sum" else total / (count or 1))
+        if op != "count":
+            if not count or not math.isfinite(value):
+                value = None
+            elif value.is_integer() and -(2**63) <= value <= 2**63:
+                value = min(int(value), 2**63 - 1)
+        result.append({group_label: key, label: value})
+    return result
 
 
 def sql_exec(db: Any, sql: str) -> Any:
@@ -385,6 +518,9 @@ def sql_exec(db: Any, sql: str) -> Any:
     kw = tokens[0][1].upper()
 
     if kw == "SELECT":
+        if (any(kind == "LPAREN" for kind, _ in tokens)
+                and any(kind == "WORD" and value.upper() == "JOIN" for kind, value in tokens)):
+            return _grouped_join(db, _Parser(tokens))
         nql, projection = sql_to_nql_projected(sql)
         rows = db.query(nql)
         if projection is None:

@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import json
 import os
+from threading import Lock
 from typing import Any, Dict, List, Optional
 
 from .cascade import BlobStore
+from .portal import _fsync_dir
 from . import portal_store as _pstore
 from . import snapshot as _snap
 from . import namespace as _ns
@@ -106,6 +108,9 @@ class NEDB:
         """
         self.log = OpLog()
         self.store = MVCCStore()
+        self._snapshot_seq = -1
+        self._archive_store = None
+        self._archive_lock = Lock()
         self.relations = Relations()
         self.indexes = Indexes()
         self.blobs: Dict[str, BlobStore] = {"warm": BlobStore("warm"), "cold": BlobStore("cold")}
@@ -151,7 +156,15 @@ class NEDB:
 
     # --- persistence (AOF) --------------------------------------------------
     def _open(self, path: str) -> None:
+        parents = []
+        if os.name == "posix":
+            directory = os.path.abspath(path)
+            while not os.path.exists(directory):
+                directory = os.path.dirname(directory)
+                parents.append(directory)
         os.makedirs(path, exist_ok=True)
+        for parent in parents:
+            _fsync_dir(parent)
         self._aof_path = os.path.join(path, "log.aof")
         self._meta_path = os.path.join(path, "meta.json")
         if os.path.exists(self._aof_path) or os.path.exists(self._meta_path):
@@ -171,6 +184,8 @@ class NEDB:
                 self._self_heal_if_needed()
         # Append mode: never truncates the existing log.
         self._aof = open(self._aof_path, "a", encoding="utf-8")
+        if os.name == "posix":
+            _fsync_dir(path)
 
     def _backfill_encrypt_if_needed(self) -> None:
         """Detect a plain-text AOF and rewrite it fully encrypted.
@@ -218,6 +233,8 @@ class NEDB:
             os.fsync(fh_out.fileno())
 
         os.replace(tmp_path, self._aof_path)
+        if os.name == "posix":
+            _fsync_dir(self.path)
         print(f"  [nedb] AOF backfill-encrypt complete.")
 
         # Drop any stale (pre-encryption) snapshot so the next open rebuilds purely
@@ -245,6 +262,8 @@ class NEDB:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self._aof_path)
+        if os.name == "posix":
+            _fsync_dir(self.path)
 
     def _self_heal_if_needed(self) -> None:
         """Repair a structurally-broken hash chain in place.
@@ -325,6 +344,8 @@ class NEDB:
             # Build the full log (needed for verify() and AS OF) but only
             # apply ops that arrive after the checkpoint to avoid double-fold.
             self.log.load(ops)
+            if 0 <= snap_seq < len(ops) and ops[snap_seq].op == "checkpoint" and ops[snap_seq].seq == snap_seq:
+                self._snapshot_seq = snap_seq
             for op in self.log.ops:
                 if op.seq > snap_seq:
                     apply_op(self.store, self.relations, self.indexes, op, self.cause_map)
@@ -402,6 +423,8 @@ class NEDB:
         if self._aof is not None:
             self._aof.flush()
             os.fsync(self._aof.fileno())
+            if os.name == "posix":
+                _fsync_dir(self.path)
 
     def close(self) -> None:
         """Flush and close the append-only log."""
@@ -666,8 +689,24 @@ class NEDB:
         if created:
             apply_op(self.store, self.relations, self.indexes, op, self.cause_map)
 
+    def _store_at(self, seq):
+        # v1 snapshots store the last version of each key. Earlier versions
+        # remain in the AOF. Reconstruct them only on the first archive read.
+        if seq is None or seq >= self._snapshot_seq:
+            return self.store
+        with self._archive_lock:
+            if self._archive_store is None:
+                archive, relations, indexes = MVCCStore(), Relations(), Indexes()
+                for op in self.log.ops:
+                    if op.seq >= self._snapshot_seq:
+                        break
+                    if op.op in ("put", "delete"):
+                        apply_op(archive, relations, indexes, op)
+                self._archive_store = archive
+            return self._archive_store
+
     def get(self, coll: str, id: str, as_of: Optional[int] = None) -> Optional[dict]:
-        doc = self.store.get(f"{coll}:{id}", as_of)
+        doc = self._store_at(as_of).get(f"{coll}:{id}", as_of)
         if as_of is None:
             return self._check_ttl(coll, id, doc)
         return doc  # time-travel reads never trigger lazy expiry
@@ -903,10 +942,11 @@ class NEDB:
         predicate = plan.get("predicate")
         search = plan.get("search")
 
+        store = self._store_at(as_of)
         candidates: Optional[set] = None
 
         # 1) full-text search is usually most selective
-        if search:
+        if search and as_of is None:
             sfields = self.indexes.search_fields(coll)
             if sfields:
                 per_term = []
@@ -924,14 +964,23 @@ class NEDB:
                     candidates = self.indexes.eq_lookup(coll, f, v)
                     break
 
+        if as_of is not None and ":" not in coll and not isinstance(store, _pstore.PortalStoreView):
+            for field, operator, value in where:
+                if operator in ("=", "<", "<=", ">", ">=") and (
+                    self.indexes.has_eq(coll, field) or (coll, field, "ordered") in self.indexes.config
+                ):
+                    candidates = store.historical_candidates(coll, field, operator, value, as_of)
+                    if candidates is not None:
+                        break
+
         # 3) fallback: scan the collection
         if candidates is None:
-            candidates = set(self.store.keys(prefix, as_of))
+            candidates = set(store.keys(prefix, as_of))
 
         # load + final predicate filter (guarantees correctness regardless of index path)
         rows = []
-        for key in candidates:
-            doc = self.store.get(key, as_of)
+        for key in (sorted(candidates) if as_of is not None else candidates):
+            doc = store.get(key, as_of)
             if doc is None:
                 continue
             # The predicate tree is authoritative when the plan carries one.
@@ -940,10 +989,17 @@ class NEDB:
             # flat conjunct list rather than a tree.
             if (eval_predicate(doc, predicate) if predicate is not None
                     else all(cmp(doc.get(f), op, v) for (f, op, v) in where)):
-                if search and not self.indexes.search_fields(coll):
-                    blob = " ".join(str(x) for x in doc.values()).lower()
-                    if not all(t in blob for t in tokenize(search)):
-                        continue
+                if search:
+                    fields = self.indexes.search_fields(coll)
+                    if fields and as_of is not None:
+                        tokens = {token for field in fields if isinstance(doc.get(field), str)
+                                  for token in tokenize(doc[field])}
+                        if not tokenize(search) or not tokenize(search).issubset(tokens):
+                            continue
+                    elif not fields:
+                        blob = " ".join(str(x) for x in doc.values()).lower()
+                        if not all(t in blob for t in tokenize(search)):
+                            continue
                 rows.append((key, doc))
 
         # ORDER BY moved DOWN the pipeline — see the ordering note below.
@@ -957,7 +1013,7 @@ class NEDB:
                     if nb in seen:
                         continue
                     seen.add(nb)
-                    d = self.store.get(nb, as_of)
+                    d = store.get(nb, as_of)
                     if d is not None:
                         trav.append((nb, d))
             rows = trav
@@ -990,7 +1046,7 @@ class NEDB:
                                 # Use cause_seq as the AS OF point so TRACE returns
                                 # the historical version that existed when the causal
                                 # link was created — not the current (possibly updated) doc.
-                                cause_doc = self.store.get(cause_key, cause_seq)
+                                cause_doc = self._store_at(cause_seq).get(cause_key, cause_seq)
                                 if cause_doc is not None:
                                     out_docs.append((cause_key, cause_doc))
                                     frontier.append(cause_doc)
@@ -1024,7 +1080,7 @@ class NEDB:
                             dep_op = self.log.ops[dep_seq]
                             if dep_op.op == "put":
                                 dep_key = dep_op.payload.get("key", "")
-                                dep_doc = self.store.get(dep_key, as_of)
+                                dep_doc = store.get(dep_key, as_of)
                                 if dep_doc is not None:
                                     out_fwd.append((dep_key, dep_doc))
                                     queue.append(dep_seq)  # continue BFS
