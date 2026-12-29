@@ -46,9 +46,26 @@ function runChild(dir, env) {
 const tmp = (l) => fs.mkdtempSync(path.join(os.tmpdir(), `nedb-dur-${l}-`));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // readBack leaves a parent-process handle open, and with HYDRATION default-on its background
-// writer can save a live checkpoint into the dir while rmSync is deleting it (ENOTEMPTY).
-// Retry the removal so a checkpoint write landing mid-delete doesn't fail the test.
-const cleanup = (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+// writer keeps saving live checkpoints into the dir on every tick. In the wrapper (term) case
+// that handle is this process's own, so the writes continue for as long as the process lives,
+// and rmSync's built-in retry window (maxRetries) gives up before a long enough gap appears
+// (ENOTEMPTY — #241 fixed the child blocks this way, but the term block still raced). Retry
+// the whole removal on a deadline instead: attempt, back off ~250 ms, try again, for up to
+// ~20 s — a checkpoint write landing mid-delete must never fail the test.
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, ms);
+const cleanup = (dir) => {
+  const deadline = Date.now() + 20000;
+  for (;;) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      return;
+    } catch (err) {
+      const code = err && err.code;
+      if ((code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM') || Date.now() >= deadline) throw err;
+      sleepSync(250);
+    }
+  }
+};
 const readBack = (dir) => { const db = NedbCore.open(dir); const raw = db.get('durability', 'doc-1'); return raw ? JSON.parse(raw) : null; };
 let failed = 0;
 const check = (ok, msg) => { console.log(`  ${ok ? '✓' : '✗'} ${msg}`); if (!ok) failed++; };
