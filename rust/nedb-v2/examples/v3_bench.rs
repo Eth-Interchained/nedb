@@ -70,8 +70,12 @@ fn run(label: &'static str, base: &Path, v3: bool, n: usize) -> Stats {
     if v3 {
         std::env::set_var("NEDB_DAG_V3", "1");
     } else {
-        std::env::remove_var("NEDB_DAG_V3");
+        std::env::set_var("NEDB_DAG_V3", "0"); // explicit opt-out (v3 is the default)
     }
+    // Legacy segment mode for both legs: this bench's compaction step needs
+    // it (compact() is a legacy-mode operation in this slice), and portal
+    // serving is not what the A/B measures.
+    std::env::set_var("NEDB_PORTAL_READS", "0");
 
     let dir = base.join(if v3 { "v3" } else { "v2" });
     let _ = fs::remove_dir_all(&dir);

@@ -704,7 +704,11 @@ mod tests {
     #[test]
     fn the_compaction_interlock_holds_on_disk_too() {
         let dir = tempdir().unwrap();
-        let db = Db::open(dir.path(), None).unwrap();
+        // Loose substrate, pinned explicitly through the constructor seam:
+        // on the (now-default) v3 substrate this store would open in portal
+        // mode, where compaction is refused for a different reason than the
+        // interlock this test is about.
+        let db = Db::open_with_hydration_substrate(dir.path(), None, false, Some(false)).unwrap();
         for i in 0..4u64 {
             db.put("orders", &i.to_string(), j(i), vec![], None, None).unwrap();
         }

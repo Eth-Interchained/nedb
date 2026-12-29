@@ -19,8 +19,10 @@
 //!                           reads and writes; NEDBD_PG_READ_ONLY=1 for reads only. Unset = off.
 //!   NEDBD_TOKEN=<token>     Bearer token for auth (optional)
 //!   NEDBD_MEMORY=1          Pure in-memory mode — no disk I/O, data lost on exit
-//!   NEDB_DAG_V3=1           Use the v3 segment/pack object store (see --dag-v3)
-//!   NEDB_FAST_FSYNC=1       macOS fast fsync (see --fast-fsync)
+//!   NEDB_DAG_V3=0           Opt out of the v3 segment/pack object store
+//!                           (default on; =0/false/off/no → v2 loose objects)
+//!   NEDB_FAST_FSYNC=0       Opt out of macOS fast fsync (default on; no-op
+//!                           off macOS; =0/false/off/no → F_FULLFSYNC)
 //!   NEDB_TMK=<32-byte-hex>  Master key for AES-256-GCM encryption (env-only —
 //!                           never a CLI flag, so it never lands in shell history)
 
@@ -34,9 +36,11 @@ USAGE:
 
 OPTIONS:
     -d, --data <DIR>      Data directory (default: ./nedb-data)
-        --dag-v3          Use the v3 segment/pack object store (sets NEDB_DAG_V3=1)
+        --dag-v3          Use the v3 segment/pack object store (sets NEDB_DAG_V3=1;
+                          this is the default — NEDB_DAG_V3=0 opts out to v2)
         --fast-fsync      macOS fast fsync — plain fsync(2) instead of F_FULLFSYNC
-                          (sets NEDB_FAST_FSYNC=1; no-op off macOS).
+                          (sets NEDB_FAST_FSYNC=1; this is the default — set
+                          NEDB_FAST_FSYNC=0 to opt out; no-op off macOS).
                           Alias: --dag-fast-sync
     -H, --host <ADDR>     Bind address (default: 127.0.0.1 — loopback only)
     -p, --port <PORT>     HTTP port (default: 7070)
@@ -55,8 +59,8 @@ ENVIRONMENT (flags take precedence when both are set):
     NEDB_TMK    32-byte hex master key for AES-256-GCM (env-only — never a flag)
 
 EXAMPLES:
-    nedbd-v2 ./data                  # v2 DAG (loose objects) at ./data
-    nedbd-v2 --dag-v3 ./data         # v3 segment store at ./data
+    nedbd-v2 ./data                  # v3 segment store at ./data (the default)
+    NEDB_DAG_V3=0 nedbd-v2 ./data    # v2 DAG (loose objects) at ./data — opt-out
     nedbd-v2 --dag-v3 --data ./data --port 7171
     nedbd-v2 ./data --pg-port 5433    # then: psql -h 127.0.0.1 -p 5433 -d mydb
     NEDB_DAG_V3=1 nedbd-v2 ./data    # env form (equivalent to --dag-v3)

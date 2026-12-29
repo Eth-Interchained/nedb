@@ -314,18 +314,45 @@ impl Db {
     }
 
     fn open_configured(db_root: &Path, dek: Option<Dek>) -> Result<Self> {
-        let hydrate = std::env::var("NITRO_NEDB_HYDRATION")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        // Nitro hydration is DEFAULT ON since the speed-flag-defaults
+        // release. Explicit opt-out: `NITRO_NEDB_HYDRATION=false`
+        // (or 0/off/no) → the pre-hydration open path.
+        let hydrate = match std::env::var("NITRO_NEDB_HYDRATION") {
+            Err(_) => true,
+            Ok(value) => {
+                let value = value.trim();
+                !(value == "0" || value.eq_ignore_ascii_case("false")
+                    || value.eq_ignore_ascii_case("off")
+                    || value.eq_ignore_ascii_case("no"))
+            }
+        };
         Self::open_with_hydration(db_root, dek, hydrate)
     }
 
     fn open_with_hydration(db_root: &Path, dek: Option<Dek>, hydrate: bool) -> Result<Self> {
+        Self::open_with_hydration_substrate(db_root, dek, hydrate, None)
+    }
+
+    /// `open_with_hydration` with the object substrate chosen explicitly
+    /// (`Some(true)` = v3 segments, `Some(false)` = v2 loose objects)
+    /// instead of from `NEDB_DAG_V3`. Crate-internal: the seam unit tests
+    /// use to pin a substrate per store — the env var is process-global,
+    /// so a threaded test run cannot set it safely.
+    pub(crate) fn open_with_hydration_substrate(
+        db_root: &Path,
+        dek: Option<Dek>,
+        hydrate: bool,
+        use_segments: Option<bool>,
+    ) -> Result<Self> {
         crate::durability::create_database_dir(db_root)?;
 
         // Split-brain guard FIRST — refuse before touching any store state.
         let dir_lock = Self::acquire_dir_lock(db_root)?;
 
-        let objects        = ObjectStore::new(db_root, dek.clone())?;
+        let objects        = match use_segments {
+            Some(b) => ObjectStore::new_with_substrate(db_root, dek.clone(), b)?,
+            None => ObjectStore::new(db_root, dek.clone())?,
+        };
         let id_index       = IdIndex::new(db_root)?;
         // The graveyard lives under its own root so it shares no path with the
         // live index and cannot be confused with it by any existing reader.
@@ -2614,28 +2641,32 @@ mod tests {
     fn hydration_fails_if_a_live_object_cannot_be_verified() {
         let dir = tempdir().unwrap();
         let hash;
+        // Loose substrate, pinned explicitly: this test removes a loose
+        // object file on disk (the env default is now the v3 substrate).
         {
-            let db = Db::open_with_hydration(dir.path(), None, false).unwrap();
+            let db = Db::open_with_hydration_substrate(dir.path(), None, false, Some(false)).unwrap();
             hash = db.put("docs", "missing", serde_json::json!({}), vec![], None, None)
                 .unwrap().hash;
             db.flush_all();
         }
         std::fs::remove_file(dir.path().join("objects").join(&hash[..2]).join(&hash[2..]))
             .unwrap();
-        assert!(Db::open_with_hydration(dir.path(), None, true).is_err());
+        assert!(Db::open_with_hydration_substrate(dir.path(), None, true, Some(false)).is_err());
     }
 
     #[test]
     fn hydrated_sql_reads_without_opening_object_or_id_files() {
         let dir = tempdir().unwrap();
         let node;
+        // Loose substrate, pinned explicitly: this test hides a loose
+        // object file on disk (the env default is now the v3 substrate).
         {
-            let db = Db::open_with_hydration(dir.path(), None, false).unwrap();
+            let db = Db::open_with_hydration_substrate(dir.path(), None, false, Some(false)).unwrap();
             node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None)
                 .unwrap();
             db.flush_all();
         }
-        let db = Arc::new(Db::open_with_hydration(dir.path(), None, true).unwrap());
+        let db = Arc::new(Db::open_with_hydration_substrate(dir.path(), None, true, Some(false)).unwrap());
         let index_path = dir.path().join("indexes/docs/id");
         let object_path = dir.path().join("objects").join(&node.hash[..2]).join(&node.hash[2..]);
         std::fs::rename(&index_path, index_path.with_extension("hidden")).unwrap();
@@ -2708,7 +2739,9 @@ mod tests {
     #[test]
     fn warm_hydration_still_verifies_the_canonical_object() {
         let dir = tempdir().unwrap();
-        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        // Loose substrate, pinned explicitly: this test rewrites a loose
+        // object file on disk (the env default is now the v3 substrate).
+        let db = Db::open_with_hydration_substrate(dir.path(), None, true, Some(false)).unwrap();
         let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
         db.flush_all();
         db.refresh_hydration_checkpoint().unwrap();
@@ -2716,7 +2749,7 @@ mod tests {
 
         let object_path = dir.path().join("objects").join(&node.hash[..2]).join(&node.hash[2..]);
         std::fs::write(object_path, b"modified").unwrap();
-        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        let db = Db::open_with_hydration_substrate(dir.path(), None, true, Some(false)).unwrap();
         assert!(db.run_hydration_pass(|| false, true).is_err());
         assert!(!db.id_index.is_hydrated());
         assert!(db.get("docs", "a").is_none());
@@ -4154,7 +4187,11 @@ mod state_roots {
     #[test]
     fn a_compaction_that_prunes_nothing_does_not_raise_the_floor() {
         let dir = tempdir().unwrap();
-        let db = Db::open(dir.path(), None).unwrap();
+        // Loose substrate, pinned explicitly through the constructor seam:
+        // this test's precondition is the v2 no-op compaction, and the env
+        // default is now the v3 substrate (the env var itself is
+        // process-global, so threaded tests must not set it).
+        let db = Db::open_with_hydration_substrate(dir.path(), None, false, Some(false)).unwrap();
         db.put("orders", "1", j(1), vec![], None, None).unwrap();
         let rec = db.create_root().unwrap();
         db.put("orders", "1", j(2), vec![], None, None).unwrap();

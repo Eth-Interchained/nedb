@@ -129,7 +129,7 @@ traversable — and the same hash chain that keeps it honest also protects it.
 
 ## Boot hydration
 
-Set `NITRO_NEDB_HYDRATION=true` in the process that opens the database. On the first exclusive open of a durable native store, the engine loads the live records and current IDs into memory, then writes `checkpoints/native-live-v1.bin` beside the database's `MANIFEST`. Allow time for this first pass and size RAM for the live dataset.
+Boot hydration is **on by default** (set `NITRO_NEDB_HYDRATION=false` — or `0`/`off`/`no` — in the process that opens the database to opt out). On the first exclusive open of a durable native store, the engine loads the live records and current IDs into memory, then writes `checkpoints/native-live-v1.bin` beside the database's `MANIFEST`. Allow time for this first pass and size RAM for the live dataset.
 
 On subsequent opens, the native Python binding and HTTP daemon read the checkpoint and start serving while a background worker warms the current ID index. Current ID pointers still determine which version is visible. This includes writes and deletions made since the checkpoint. A query that needs an index the worker is still warming can incur disk reads.
 
@@ -169,7 +169,8 @@ Three invariants govern them:
    when routing becomes worthwhile — measured, not guessed.
 
 Both cores implement the same byte-identical format — the Rust engine
-(`NEDB_PORTAL_READS=1` / `SegmentStore::open_portal_mode`) and the Python
+(`NEDB_PORTAL_READS`, on by default in the Rust engine /
+`SegmentStore::open_portal_mode`; `NEDB_PORTAL_READS=0` opts out) and the Python
 engine (`nedb.portal`, including `PortalSet` newest-first multi-shard
 reads) — proven by a cross-core fixture each core reads from the other,
 byte for byte. Local-first by design; the registry's optional `uri`
@@ -858,8 +859,8 @@ Off by default — feature-gated at compile time, flag-gated at runtime, and `ex
 
 **The v3 storage line — consolidated, spec'd, and (as of 2.4.3) cleanly published across every platform.** It makes the NEDB **v3 segment/pack object store** a first-class, fully-documented feature:
 
-- **`--dag-v3`** (opt-in) — append-only segment store: one `fsync` per group-commit, `.idx` sidecars, compaction, non-destructive dual-read. Took a real itcd chainstate flush from *minutes* to **~1.3 s**. Parsed as a real flag by `nedbd-v2` as of v2.4.3 (or set `NEDB_DAG_V3=1`). (See the v3 section below.)
-- **`NEDB_FAST_FSYNC`** — macOS fast-fsync: a plain `fsync(2)` instead of `F_FULLFSYNC` (default off; no-op on Linux/Windows).
+- **`--dag-v3`** — append-only segment store: one `fsync` per group-commit, `.idx` sidecars, compaction, non-destructive dual-read. Took a real itcd chainstate flush from *minutes* to **~1.3 s**. Parsed as a real flag by `nedbd-v2` as of v2.4.3 (or set `NEDB_DAG_V3=1`). **On by default** since the speed-flag-defaults release; `NEDB_DAG_V3=0` (or false/off/no) opts out to the v2 loose-object layout. (See the v3 section below.)
+- **`NEDB_FAST_FSYNC`** — macOS fast-fsync: a plain `fsync(2)` instead of `F_FULLFSYNC` (**on by default** since the speed-flag-defaults release; `NEDB_FAST_FSYNC=0` opts out; no-op on Linux/Windows). Note the trade: on macOS a sudden power cut can lose the last unsynced batch (process crashes are still safe) — opt out if you need the full hardware-cache barrier.
 - Durable **flush-on-close** — and, as of 2.5.x, **flush-on-exit** on `Ctrl+C` / `SIGTERM` (see [**docs/DURABILITY.md**](docs/DURABILITY.md)) — a **Windows-safe id-index** (percent-encodes filesystem-unsafe ids), and idempotent object re-writes.
 - **`docs/SPEC.md` §3** now formally specifies the v2 object store, the v3 substrate, and the durability model.
 
@@ -1761,6 +1762,7 @@ v3 batches objects into append-only **segment packs** — `objects/segments/seg-
 ```bash
 # Engine / nedbd-v2 (the native daemon from npm / the native wheel)
 nedbd-v2 --dag-v3 --data /var/lib/nedb     # real flag as of v2.4.3 — or set NEDB_DAG_V3=1
+                                           # (v3 is the default; NEDB_DAG_V3=0 opts out)
 
 # itcd — Bitcoin-fork node embedding NEDB via nedb-ffi
 interchainedd -dagv3                        # puts chainstate AND block index on segments

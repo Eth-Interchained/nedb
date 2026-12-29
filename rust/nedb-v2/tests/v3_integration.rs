@@ -5,8 +5,9 @@
 //! NEDB v3 integration tests — Db-level behavior of the segment substrate.
 //!
 //! These exercise the public `Db` API end to end: v3 write/read/reopen,
-//! compaction/pruning, dual-read migration from v2 loose objects, and the
-//! default-off (v2) path. Kept in a SINGLE test fn because the v3 switch is the
+//! compaction/pruning, dual-read migration from v2 loose objects, the
+//! default-on (v3) path, and the NEDB_DAG_V3=0 opt-out (v2) path. Kept in a
+//! SINGLE test fn because the v3 switch is the
 //! process-global `NEDB_DAG_V3` env var read at `Db::open`; running the
 //! scenarios sequentially avoids racing it across parallel test threads.
 
@@ -54,6 +55,10 @@ fn value(db: &Db, coll: &str, id: &str) -> Option<String> {
 #[test]
 fn compaction_prunes_history_and_degrades_gracefully() {
     std::env::set_var("NEDB_DAG_V3", "1");
+    // Legacy segment mode: this file exercises compact(), which is a
+    // legacy-mode operation in this slice (portal mode refuses it, with
+    // the remedy in the error). Portal serving has its own suites.
+    std::env::set_var("NEDB_PORTAL_READS", "0");
     let tmp = std::env::temp_dir().join(format!("nedb_compact_hist_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let db = Db::open(&tmp, None).unwrap();
@@ -93,6 +98,10 @@ fn v3_segment_substrate_end_to_end() {
 
     // ── 1. v3 mode: write / read / reopen ──────────────────────────────────────
     std::env::set_var("NEDB_DAG_V3", "1");
+    // Legacy segment mode (see the compaction test above): compact() below
+    // is a legacy-mode operation in this slice. Section 5 restores the
+    // defaults and pins the portal-mode compact contract.
+    std::env::set_var("NEDB_PORTAL_READS", "0");
     let d1 = tmp.join("v3");
     {
         let db = Db::open(&d1, None).unwrap();
@@ -129,7 +138,7 @@ fn v3_segment_substrate_end_to_end() {
 
     // ── 3. dual-read migration: v2 loose objects readable in v3 mode ──────────
     let d2 = tmp.join("migrate");
-    std::env::remove_var("NEDB_DAG_V3"); // write as v2 loose objects first
+    std::env::set_var("NEDB_DAG_V3", "0"); // explicit opt-out: write as v2 loose objects first
     {
         let db = Db::open(&d2, None).unwrap();
         put_one(&db, "coins", "old-1", "loose-1");
@@ -154,7 +163,7 @@ fn v3_segment_substrate_end_to_end() {
         assert_eq!(value(&db, "coins", "new-1").as_deref(), Some("seg-1"));
     }
 
-    // ── 4. default OFF == v2 loose objects, no segments ────────────────────────
+    // ── 4. default (no flag) == v3 segments; explicit opt-out == v2 loose ─────
     std::env::remove_var("NEDB_DAG_V3");
     let d3 = tmp.join("default");
     {
@@ -162,7 +171,29 @@ fn v3_segment_substrate_end_to_end() {
         put_one(&db, "coins", "x", "y");
         assert_eq!(value(&db, "coins", "x").as_deref(), Some("y"));
     }
-    assert!(!d3.join("objects").join("segments").is_dir(), "default (no flag) must stay v2 loose");
+    assert!(d3.join("objects").join("segments").is_dir(), "default (no flag) must use the v3 segment store");
+
+    std::env::set_var("NEDB_DAG_V3", "0");
+    let d4 = tmp.join("optout");
+    {
+        let db = Db::open(&d4, None).unwrap();
+        put_one(&db, "coins", "x", "y");
+        assert_eq!(value(&db, "coins", "x").as_deref(), Some("y"));
+    }
+    assert!(!d4.join("objects").join("segments").is_dir(), "NEDB_DAG_V3=0 must stay v2 loose");
+    std::env::remove_var("NEDB_DAG_V3");
+
+    // ── 5. default mode pins the documented compact() contract ───────────────
+    // With no opt-outs set, a store opens in portal mode, where compact()
+    // is refused in this slice — with the remedy named in the error.
+    std::env::remove_var("NEDB_PORTAL_READS");
+    let d5 = tmp.join("defaultcompact");
+    {
+        let db = Db::open(&d5, None).unwrap();
+        put_one(&db, "coins", "x", "y");
+        let err = db.compact().unwrap_err().to_string();
+        assert!(err.contains("NEDB_PORTAL_READS=0"), "default-mode compact must name its remedy: {}", err);
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -184,6 +215,7 @@ fn compaction_prunes_history_and_verification_says_so_plainly() {
     use nedb_engine::root::{RecordStatus, Recomputation, UnavailableReason};
 
     std::env::set_var("NEDB_DAG_V3", "1");
+    std::env::set_var("NEDB_PORTAL_READS", "0"); // compact(): legacy-mode operation in this slice
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path(), None).unwrap();
 
