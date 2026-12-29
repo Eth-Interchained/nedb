@@ -34,7 +34,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "31.0.0"
+version = "31.10.301990"
 edition = "2021"
 license = "BUSL-1.1"
 repository = "https://github.com/Eth-Interchained/nedb"
