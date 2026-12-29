@@ -3,8 +3,20 @@ use nedb_engine::Db;
 use serde_json::json;
 use std::{fs, sync::Arc};
 
+/// This file's subject is the loose-object durability protocol: the tests
+/// below rename and replace loose object files to simulate sync failures,
+/// and the PendingFiles/MANIFEST gating they exercise exists only on the
+/// v2 substrate. Pin the whole file to it (the env default is now v3).
+/// The Once guarantees the variable is set before any test in this
+/// process opens a database, whichever test runs first.
+fn loose_substrate() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("NEDB_DAG_V3", "0"));
+}
+
 #[test]
 fn a_failed_object_sync_keeps_the_old_manifest_and_retry_publishes_the_write() {
+    loose_substrate();
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path(), None).unwrap();
     let first = db.put("docs", "x", json!({"v":1}), vec![], None, None).unwrap();
@@ -30,6 +42,7 @@ fn a_failed_object_sync_keeps_the_old_manifest_and_retry_publishes_the_write() {
 
 #[test]
 fn concurrent_explicit_flushes_reopen_every_acknowledged_version() {
+    loose_substrate();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(dir.path(),None).unwrap());
     let versions = std::thread::scope(|s| {
@@ -61,6 +74,7 @@ fn concurrent_explicit_flushes_reopen_every_acknowledged_version() {
 fn an_openable_object_that_rejects_fsync_prevents_manifest_publication() {
     use std::os::unix::fs::symlink;
 
+    loose_substrate();
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path(), None).unwrap();
     let put = |value| db.put("visits", "x", json!({"v": value}), vec![], None, None).unwrap();

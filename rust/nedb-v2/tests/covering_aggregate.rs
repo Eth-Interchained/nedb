@@ -89,7 +89,33 @@ fn verified_corruption_invalidates_a_warm_projection() {
     let sql=query(seq,"","SUM(t.fee)");
     assert_eq!(parity(&db,&sql)[0]["amount"],1);
     let hash=db.get("tickets","f").unwrap().hash;
-    std::fs::write(dir.path().join("objects").join(&hash[..2]).join(&hash[2..]), b"tampered").unwrap();
+    // Corrupt the object's stored bytes wherever the substrate put them:
+    // a loose object file on the v2 substrate, or inside a segment file
+    // on v3 (the default). Either way the stored content no longer
+    // matches its hash, which is what this test exercises.
+    let loose = dir.path().join("objects").join(&hash[..2]).join(&hash[2..]);
+    if loose.exists() {
+        std::fs::write(&loose, b"tampered").unwrap();
+    } else {
+        let seg_dir = dir.path().join("objects").join("segments");
+        let mut corrupted = false;
+        for entry in std::fs::read_dir(&seg_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().map_or(false, |e| e == "dat") {
+                let mut bytes = std::fs::read(&path).unwrap();
+                // The f node's own record — not the collections-registry
+                // node that also names the relation.
+                let marker = b"\"id\":\"f\",\"coll\":\"tickets\"";
+                if let Some(pos) = bytes.windows(marker.len()).position(|w| w == marker) {
+                    bytes[pos..pos + 8].copy_from_slice(b"tampered");
+                    std::fs::write(&path, bytes).unwrap();
+                    corrupted = true;
+                    break;
+                }
+            }
+        }
+        assert!(corrupted, "the tickets object must be findable in a segment file");
+    }
     assert!(db.verify().1.contains(&hash));
     assert!(rows(&db,&sql).is_empty());
 }

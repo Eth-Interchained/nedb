@@ -70,17 +70,22 @@ pub(crate) fn blake2b(data: &[u8]) -> String {
     hex::encode(&h.finalize()[..32])   // use first 32 bytes → 64 hex chars
 }
 
-/// NEDB v3 opt-in: the `--dag-v3` flag sets `NEDB_DAG_V3`, which switches the
-/// object substrate to the packed segment store. Default off → byte-for-byte v2.
+/// NEDB v3: the `--dag-v3` flag sets `NEDB_DAG_V3`, which switches the
+/// object substrate to the packed segment store. DEFAULT ON since the
+/// speed-flag-defaults release: unset (or 1/true/on/yes) → segment store.
+/// Explicit opt-out: `NEDB_DAG_V3=0` (or false/off/no) → byte-for-byte v2
+/// loose-object layout. Opening a v2 store in v3 mode stays non-destructive
+/// (dual-read); the opt-out exists for anyone who needs the old write layout.
 fn dag_v3_enabled() -> bool {
-    std::env::var("NEDB_DAG_V3")
-        .map(|v| {
+    match std::env::var("NEDB_DAG_V3") {
+        Err(_) => true,
+        Ok(v) => {
             let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-                     || v.eq_ignore_ascii_case("on")
-                     || v.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
+            !(v == "0" || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no"))
+        }
+    }
 }
 
 pub(crate) fn encrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
@@ -123,12 +128,25 @@ pub struct ObjectStore {
 
 impl ObjectStore {
     pub fn new(db_root: &Path, dek: Option<Dek>) -> Result<Self> {
+        Self::new_with_substrate(db_root, dek, dag_v3_enabled())
+    }
+
+    /// `ObjectStore::new` with the segment substrate chosen explicitly
+    /// instead of from `NEDB_DAG_V3`. Crate-internal: the seam unit tests
+    /// use to pin a substrate per store — the env var is process-global,
+    /// so a threaded test run cannot set it without changing the substrate
+    /// under every other database opened at that instant.
+    pub(crate) fn new_with_substrate(
+        db_root: &Path,
+        dek: Option<Dek>,
+        use_segments: bool,
+    ) -> Result<Self> {
         let root = db_root.join("objects");
         fs::create_dir_all(&root)
             .context("create objects/ dir")?;
-        // v3 opt-in: bring up the packed segment substrate (and rebuild its
-        // index by scanning existing segments). Off by default → loose objects.
-        let seg = if dag_v3_enabled() {
+        // v3 segment substrate (default on; NEDB_DAG_V3=0 opts out to loose
+        // objects): bring it up and rebuild its index by scanning segments.
+        let seg = if use_segments {
             Some(crate::segment::SegmentStore::open(&root)?)
         } else {
             None
@@ -412,7 +430,9 @@ mod tests {
     #[test]
     fn tamper_detected() {
         let dir = tempdir().unwrap();
-        let store = ObjectStore::new(dir.path(), None).unwrap();
+        // Loose substrate, pinned explicitly: this test corrupts a loose
+        // object file on disk (the env default is now the v3 substrate).
+        let store = ObjectStore::new_with_substrate(dir.path(), None, false).unwrap();
         let mut node = make_node("1", "blocks", 1);
         let hash = store.write(&mut node).unwrap();
         // Corrupt the object file

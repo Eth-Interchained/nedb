@@ -214,8 +214,9 @@ amendment, confirmed by Mark. The six calls:
    a monolithic `snapshot.json`. Open then = registry + the AOF tail
    after the checkpoint watermark. Sealed history on disk, live tail in
    RAM — the Rust shape, in Python's own checkpoint rhythm.
-2. **One switch, both engines.** `NEDB_PORTAL_READS=1`, or the
-   constructor flag `NEDB(path, portal_reads=True)`; the flag wins.
+2. **One switch, both engines.** `NEDB_PORTAL_READS` (on by default in
+   the Rust engine; `=0` opts out), or the constructor flag
+   `NEDB(path, portal_reads=True)`; the flag wins.
 3. **Gets are portal-native; scans stream bounded.** Nothing silently
    falls back to full materialization. An operation portal mode cannot
    serve bounded returns an explicit capability error.
@@ -382,7 +383,7 @@ target the fixture must prove, not a claim.
   implements the byte-identical formats for both addressing semantics
   (KV shards as `key-hash`, content shards as `content-digest`). On the
   Rust side, the engine open itself is now portal-aware:
-  `SegmentStore::open_portal_mode` (or `NEDB_PORTAL_READS=1`) serves
+  `SegmentStore::open_portal_mode` (or `NEDB_PORTAL_READS`, on by default) serves
   sealed segments through portals instead of indexing them in RAM —
   compaction is refused in portal mode in this slice, and a segment
   whose `.idx` fails registration falls back to the legacy in-memory

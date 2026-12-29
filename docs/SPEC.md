@@ -76,7 +76,8 @@ unreferenced object ignored on startup.
 The default one-file-per-object layout is corruption-proof but caps throughput at the
 filesystem's small-file metadata rate (low hundreds of writes/s on real disks) — a hard
 ceiling for high-write workloads (blockchain chainstate, event sourcing). The **v3 substrate**
-(`--dag-v3` / `NEDB_DAG_V3`, **default off**) keeps the v2 logical model byte-for-byte and
+(`--dag-v3` / `NEDB_DAG_V3`, **default on** since the speed-flag-defaults
+release; `NEDB_DAG_V3=0` opts out) keeps the v2 logical model byte-for-byte and
 changes only *where the bytes live*:
 
 - **Segment packs** — immutable objects are appended into `objects/segments/seg-NNNNNN.dat` as
@@ -98,7 +99,8 @@ group-commit). The object store *is* the WAL; a `MANIFEST` of `(seq, head)` chec
 O(1) **warm restart**, and a `Db` flushes on close (`Drop`) so write-then-drop is durable
 without an explicit flush. On macOS, `NEDB_FAST_FSYNC` (`-dagfastsync`) substitutes a plain
 `fsync(2)` for std's `F_FULLFSYNC` (a full hardware-cache barrier, 10–100× slower on
-Fusion/SATA) — crash-safe, much faster flush, default off. A torn segment tail is truncated on open.
+Fusion/SATA) — crash-safe, much faster flush, default on since the
+speed-flag-defaults release (`NEDB_FAST_FSYNC=0` opts out). A torn segment tail is truncated on open.
 
 ---
 

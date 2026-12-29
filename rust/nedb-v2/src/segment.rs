@@ -25,8 +25,9 @@
 //!      `hash -> (offset,len)` index file so cold start loads it instead of
 //!      rescanning every record. Missing/corrupt `.idx` falls back to a scan.
 //!
-//! Opt-in only: `ObjectStore` instantiates this when `NEDB_DAG_V3` is set
-//! (surfaced as the `--dag-v3` flag). Default storage is byte-for-byte v2.
+//! Default substrate: `ObjectStore` instantiates this unless `NEDB_DAG_V3=0`
+//! opts out (the `--dag-v3` flag forces it on). With the opt-out, storage is
+//! byte-for-byte v2 loose objects.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -143,9 +144,10 @@ pub struct SegmentStore {
     index: DashMap<String, SegmentLocation>,
     active: Mutex<Active>,
     max_segment_bytes: u64,
-    /// macOS fast-fsync opt-in (from `NEDB_FAST_FSYNC`). When true, durability
-    /// points use a plain `fsync(2)` instead of std's `sync_all` (= F_FULLFSYNC
-    /// on macOS). Off by default → identical, full-durability behavior.
+    /// macOS fast-fsync (from `NEDB_FAST_FSYNC`; default on). When true,
+    /// durability points use a plain `fsync(2)` instead of std's `sync_all`
+    /// (= F_FULLFSYNC on macOS). Opt out with NEDB_FAST_FSYNC=0 for the
+    /// full-durability behavior. No-op off macOS.
     fast_fsync: bool,
     /// Read-handle cache: one shared, read-only `File` per segment. Reads go
     /// through positional I/O (`pread` on Unix, `seek_read` on Windows) with an
@@ -158,46 +160,56 @@ pub struct SegmentStore {
     /// behind the `active` mutex. Cleared on `compact()` — old segment ids are
     /// never referenced again after the index swap.
     read_handles: DashMap<u32, Arc<File>>,
-    /// Portal mode (NEDB_PORTAL_READS / open_portal_mode): sealed segments
-    /// are NOT indexed in memory. They are served through portals —
-    /// on-disk binary search of each sealed segment's `.idx` — so the
-    /// in-memory index holds only the active segment's entries, however
-    /// large the sealed history grows. None = legacy mode (default).
+    /// Portal mode (NEDB_PORTAL_READS / open_portal_mode; default on):
+    /// sealed segments are NOT indexed in memory. They are served through
+    /// portals — on-disk binary search of each sealed segment's `.idx` —
+    /// so the in-memory index holds only the active segment's entries,
+    /// however large the sealed history grows. None = legacy mode
+    /// (NEDB_PORTAL_READS=0).
     portals: Option<Vec<crate::portal::Portal>>,
 }
 
-/// Portal-reads opt-in, mirroring the NEDB_DAG_V3 pattern. Default off:
-/// the legacy open is byte-for-byte the old behavior.
+/// Portal-reads, mirroring the NEDB_DAG_V3 pattern. DEFAULT ON since the
+/// speed-flag-defaults release (engages only in DAG_V3 segment mode).
+/// Explicit opt-out: `NEDB_PORTAL_READS=0` (or false/off/no) → the legacy
+/// open, byte-for-byte the old behavior.
 fn portal_reads_enabled() -> bool {
-    std::env::var("NEDB_PORTAL_READS")
-        .map(|v| {
+    match std::env::var("NEDB_PORTAL_READS") {
+        Err(_) => true,
+        Ok(v) => {
             let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-                     || v.eq_ignore_ascii_case("on")
-                     || v.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
+            !(v == "0" || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no"))
+        }
+    }
 }
 
+/// Fast fsync. DEFAULT ON since the speed-flag-defaults release (a no-op
+/// off macOS, where sync_all is already a plain fsync). Explicit opt-out:
+/// `NEDB_FAST_FSYNC=0` (or false/off/no) → `File::sync_all()` everywhere
+/// (F_FULLFSYNC on macOS), the full hardware-cache-barrier choice.
 fn fast_fsync_enabled() -> bool {
-    std::env::var("NEDB_FAST_FSYNC")
-        .map(|v| {
+    match std::env::var("NEDB_FAST_FSYNC") {
+        Err(_) => true,
+        Ok(v) => {
             let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-                     || v.eq_ignore_ascii_case("on")
-                     || v.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
+            !(v == "0" || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no"))
+        }
+    }
 }
 
 /// Durability point for a segment file.
 ///
-/// Default (`fast = false`) is `File::sync_all()` everywhere — the safe,
-/// power-loss-durable choice. On macOS that maps to `F_FULLFSYNC` (a full
-/// hardware-cache flush to platter), which is often 10-100x slower than the
-/// plain `fsync(2)` Linux/Windows already use, especially on Fusion/SATA disks.
+/// With `fast = false` (opt out via `NEDB_FAST_FSYNC=0`) durability is
+/// `File::sync_all()` everywhere — the safe, power-loss-durable choice.
+/// On macOS that maps to `F_FULLFSYNC` (a full hardware-cache flush to
+/// platter), which is often 10-100x slower than the plain `fsync(2)`
+/// Linux/Windows already use, especially on Fusion/SATA disks.
 ///
-/// With `fast = true` (set via `NEDB_FAST_FSYNC`), macOS uses plain `fsync(2)`:
+/// With `fast = true` (the default; set explicitly via `NEDB_FAST_FSYNC=1`), macOS uses plain `fsync(2)`:
 /// the write reaches the drive (crash-safe) but the drive may still hold it in a
 /// volatile cache, so a sudden power cut could lose the last unsynced batch. NEDB
 /// v3 tolerates that — content-addressed objects, torn-tail truncation on open,
@@ -226,8 +238,9 @@ impl SegmentStore {
     }
 
     /// Open (or create) the segment store under `{objects_root}/segments`.
-    /// With NEDB_PORTAL_READS set, sealed segments are served through
-    /// portals instead of the in-memory index (see open_portal_mode).
+    /// By default (NEDB_PORTAL_READS unset or on), sealed segments are
+    /// served through portals instead of the in-memory index (see
+    /// open_portal_mode); NEDB_PORTAL_READS=0 selects the legacy open.
     pub fn open(objects_root: &Path) -> Result<Self> {
         if portal_reads_enabled() {
             return Self::open_portal_mode(objects_root);
@@ -306,14 +319,7 @@ impl SegmentStore {
             .with_context(|| format!("open active segment {:?}", active_path))?;
         file.seek(SeekFrom::Start(active_end))?;
 
-        let fast_fsync = std::env::var("NEDB_FAST_FSYNC")
-            .map(|v| {
-                let v = v.trim();
-                v == "1" || v.eq_ignore_ascii_case("true")
-                         || v.eq_ignore_ascii_case("on")
-                         || v.eq_ignore_ascii_case("yes")
-            })
-            .unwrap_or(false);
+        let fast_fsync = fast_fsync_enabled();
 
         Ok(Self {
             dir,
@@ -771,7 +777,7 @@ impl SegmentStore {
     /// is swapped in place.
     pub fn compact(&self, live: &HashSet<String>) -> Result<CompactStats> {
         if self.portals.is_some() {
-            bail!("compact is not supported in portal mode in this slice; reopen without NEDB_PORTAL_READS to compact");
+            bail!("compact is not supported in portal mode in this slice; reopen with NEDB_PORTAL_READS=0 to compact");
         }
         let mut active = self.active.lock().unwrap();
 
@@ -1025,7 +1031,10 @@ mod tests {
     #[test]
     fn compaction_keeps_live_drops_dead() {
         let dir = tempdir().unwrap();
-        let s = SegmentStore::open(dir.path()).unwrap();
+        // Legacy (non-portal) open, via the explicit constructor: compact()
+        // is a legacy-mode operation in this slice, and SegmentStore::open
+        // now defaults to portal mode.
+        let s = SegmentStore::open_with_max(dir.path(), DEFAULT_MAX_SEGMENT_BYTES).unwrap();
         let keep = put_get_hash(&s, b"keep me");
         let _drop1 = put_get_hash(&s, b"drop me 1");
         let _drop2 = put_get_hash(&s, b"drop me 2");
@@ -1043,7 +1052,7 @@ mod tests {
         assert_eq!(s.all_hashes().len(), 1);
 
         // And it survives a reopen (new segments + index swap persisted).
-        let s2 = SegmentStore::open(dir.path()).unwrap();
+        let s2 = SegmentStore::open_with_max(dir.path(), DEFAULT_MAX_SEGMENT_BYTES).unwrap();
         assert_eq!(s2.get(&keep).unwrap().unwrap(), b"keep me");
         assert!(s2.get(&_drop1).unwrap().is_none());
 
