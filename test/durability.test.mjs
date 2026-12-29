@@ -45,6 +45,10 @@ function runChild(dir, env) {
 
 const tmp = (l) => fs.mkdtempSync(path.join(os.tmpdir(), `nedb-dur-${l}-`));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// readBack leaves a parent-process handle open, and with HYDRATION default-on its background
+// writer can save a live checkpoint into the dir while rmSync is deleting it (ENOTEMPTY).
+// Retry the removal so a checkpoint write landing mid-delete doesn't fail the test.
+const cleanup = (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 const readBack = (dir) => { const db = NedbCore.open(dir); const raw = db.get('durability', 'doc-1'); return raw ? JSON.parse(raw) : null; };
 let failed = 0;
 const check = (ok, msg) => { console.log(`  ${ok ? '✓' : '✗'} ${msg}`); if (!ok) failed++; };
@@ -60,7 +64,7 @@ console.log('\n  N E D B  ·  embedded durability under SIGKILL');
   child.kill('SIGKILL'); await new Promise((r) => child.on('exit', r));
   const doc = readBack(dir);
   check(doc !== null && doc._hash === hash, `after SIGKILL + reopen the document is present with the acknowledged hash (${doc ? doc._hash.slice(0, 12) + '…' : 'GONE'})`);
-  fs.rmSync(dir, { recursive: true, force: true });
+  cleanup(dir);
 }
 
 // ── negative control: ticker disabled → the write must be lost ─────────────
@@ -72,7 +76,7 @@ console.log('\n  N E D B  ·  embedded durability under SIGKILL');
   child.kill('SIGKILL'); await new Promise((r) => child.on('exit', r));
   const doc = readBack(dir);
   check(doc === null, `with the ticker disabled the same sequence loses the write (${doc ? 'unexpectedly present' : 'gone, as the control requires'})`);
-  fs.rmSync(dir, { recursive: true, force: true });
+  cleanup(dir);
 }
 
 // ── wrapper: graceful SIGTERM with the ticker OFF → the exit flush must save it ──
@@ -84,7 +88,7 @@ console.log('\n  N E D B  ·  embedded durability under SIGKILL');
   child.kill('SIGTERM'); await new Promise((r) => child.on('exit', r));
   const doc = readBack(dir);
   check(doc !== null && doc._hash === hash, `after SIGTERM the exit-flush wrapper made the write durable (${doc ? 'present' : 'GONE'})`);
-  fs.rmSync(dir, { recursive: true, force: true });
+  cleanup(dir);
 }
 
 if (failed) { console.log(`\n  ${failed} check(s) failed`); process.exit(1); }
